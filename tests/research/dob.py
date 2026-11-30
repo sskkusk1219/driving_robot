@@ -80,6 +80,25 @@ class PedalDisturbanceObserver:
         self._prev_t: float | None = None
         self._prev_speed: float | None = None
 
+    def reset(self) -> None:
+        """推定をやり直す（2026-12-01 ProblemReport_20261130 6b）。d_accel・d_brake・d_accel_low・
+        d_brake_low を 0 にし、更新回数も 0 に戻す。反対のペダルへ移っている間は人のペダルの動きを
+        外乱として学んでしまうので、移る時・戻る時に呼んで、そこで学んだ値を持ち越さない。
+        履歴（_hist）と前周期の車速・時刻も捨てる: 移っている間は update を呼ばないので、残すと
+        遅れた u が古い値のまま引かれ、加速度の差分（meas）も何秒も開いた 2 点から測ってしまう。
+        捨てれば、遅れの分の履歴がたまるまで `_delayed` が None を返し、更新は自然に止まる。
+        表・Tq・遅れ・設定（split_low など）は変えない。"""
+        self.d_accel = 0.0
+        self.d_brake = 0.0
+        self.d_accel_low = 0.0
+        self.d_brake_low = 0.0
+        self.n_accel = self.n_brake = 0
+        self.n_accel_low = self.n_brake_low = 0
+        self.n_fast_accel = self.n_fast_brake = 0
+        self._hist.clear()
+        self._prev_t = None
+        self._prev_speed = None
+
     def estimate(self, *, is_accel: bool, low: bool = False) -> float:
         if low:
             return self.d_accel_low if is_accel else self.d_brake_low

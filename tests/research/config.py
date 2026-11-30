@@ -241,6 +241,12 @@ class ModeDriveSection:
     # 1 周期ごとに governor_reduce_step_pct ずつ下げる安全網（手順 2 のパターン走行と同じ規則）
     decel_governor: bool = True
     governor_reduce_step_pct: float = 2.0
+    # 2026-11-30 ProblemReport_20261130 段2: 減速が上限 × governor_release_frac を下回ったら、
+    # 頭打ちを 1 周期ごとに governor_raise_step_pct ずつ戻し、指令に届いたら外す
+    # （pattern_loop の gov_release_frac・gov_raise_step_pct と同じ規則）。0 ＝ 解除しない
+    # （今と同じ・穴 B のまま）。値は pattern_loop からの流用で根拠のない仮の値
+    governor_release_frac: float = 0.0
+    governor_raise_step_pct: float = 0.5
     # 使っていないペダルの待機位置 = vehicle.min_*_opening_pct（0% から触れる位置までの空走を
     # なくす）。false なら 0%
     pedal_standby: bool = True
@@ -1090,6 +1096,32 @@ class ForwardMapSection:
     # 同 案C: true なら惰行の補助にも I を足す（補助のペダルの側で貯め、a_I を要る加速度に足す。
     # 切られた周期は浅い向きに貯めない）。既定 false ＝ 今と完全に同じ
     c10_integral_coast_assist: bool = False
+    # 2026-11-30 ProblemReport_20261130 段1: true なら、調停・安全網（片足ルール・ペダルの
+    # 速さの制限・安全網）とガバナーで指令より浅く出た周期を、I に「深い向きに切られた」と知らせる
+    # （今は「浅い向きに切られた」と知らせ、速すぎの I が −218 まで貯まった）。
+    # 浅い向きに知らせるのは min・遊びの下限で切られたときだけ。既定 false ＝ 今と完全に同じ
+    c10_integral_cut_fix: bool = False
+    # 同 段3: true なら、計画のペダルがもう浅くできない（min・遊びの下限で止まっている）のに
+    # |偏差| ≥ cross_pedal_enter_dev_kmh のとき、反対のペダルへ移る（速すぎ→ブレーキ・遅すぎ→
+    # アクセル）。開度は「要る加速度 ＋ 偏差 ÷ τ」を反対のペダルの表で引いた値（遊びの下限を掛け、
+    # I・DOB は使わない）。戻すのは反対のペダルの先読みの偏差 p が移った向き d で d×p ≤
+    # cross_pedal_exit_dev_kmh のとき（帯を跨いで反対側へ抜けても戻る。2026-12-01 6a）。
+    # 入るときは、反対のペダルの先読みの偏差 p も同じ向きで enter を超えていること
+    # （ブレーキへ移るなら p_b ≤ −enter・アクセルへ移るなら p_a ≥ +enter。p が測れなければ
+    # 今の偏差。戻した直後に今の偏差だけで入り直して 0.05 s ごとに入り切りしていた。6e）。
+    # 停車保持の場面・惰行・停止・先置きの行では入らない。C10 の行が要る。
+    # 根拠（ユーザー決定 2026-11-30）: enter 2.0 ＝ 試験の有効幅 ±2 km/h（通常走行の最大は 1.3）、
+    # exit 0.5 ＝ 通常走行の 99% の行が入る幅 0.3〜0.5。
+    # ログ: cross_active・cross_pred_dev_kmh。既定 false ＝ 今と完全に同じ
+    cross_pedal_enabled: bool = False
+    cross_pedal_enter_dev_kmh: float = 2.0
+    cross_pedal_exit_dev_kmh: float = 0.5
+    # 2026-12-01 ProblemReport_20261130 6f（ユーザー決定）: true なら C10 の表の引き直し
+    # （`deviation_offset_detail`）も、要る加速度が表の端を超えたとき端から比例で深く踏む
+    # （平均の効き g ＝ u_edge ÷ (a_edge − a0)。大きさは使っているペダルの校正の最大開度で止める）。
+    # 最大開度で止まった周期は I に「深い向きに切られた」と知らせる（表の端で止まって I が
+    # −1.9 → −8.7 km/h/s まで貯まっていた）。既定 false ＝ 今と完全に同じ
+    c10_extrapolate_table_edge: bool = False
     # 2026-11-09 ProblemReport_20261109_定速の小さな揺れ 段2: true で C10 の P に渡る偏差だけを
     # f(dev) に置き換える（I・DOB は今の dev のまま）。|dev| ≤ e: f ＝ r × dev、|dev| > e:
     # f ＝ 符号 × (r × e ＋ (|dev| − e))（値が連続・外の傾きは今と同じ）。小さい偏差だけ P を弱めて
@@ -2170,6 +2202,11 @@ def validate_config(cfg: ResearchConfig) -> list[str]:
         f"forward_map.play_floor_rise_kmhs は正値: {fm.play_floor_rise_kmhs}",
     )
     need(
+        fm.cross_pedal_enter_dev_kmh > fm.cross_pedal_exit_dev_kmh > 0.0,
+        "forward_map.cross_pedal_enter_dev_kmh > cross_pedal_exit_dev_kmh > 0 にしてください"
+        f"（現在: {fm.cross_pedal_enter_dev_kmh}・{fm.cross_pedal_exit_dev_kmh}）",
+    )
+    need(
         not (fm.coast_assist_accel_no_floor or fm.coast_assist_brake_wait_floor)
         or fm.coast_assist_handover,
         "forward_map.coast_assist_accel_no_floor・coast_assist_brake_wait_floor は "
@@ -2536,6 +2573,15 @@ def validate_config(cfg: ResearchConfig) -> list[str]:
     need(
         cfg.mode_drive.governor_reduce_step_pct > 0.0,
         "mode_drive.governor_reduce_step_pct は正値",
+    )
+    need(
+        0.0 <= cfg.mode_drive.governor_release_frac < 1.0,
+        "mode_drive.governor_release_frac は 0 以上 1 未満"
+        f"（現在: {cfg.mode_drive.governor_release_frac}）",
+    )
+    need(
+        cfg.mode_drive.governor_raise_step_pct > 0.0,
+        "mode_drive.governor_raise_step_pct は正値",
     )
 
     ex = cfg.excite

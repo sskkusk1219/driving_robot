@@ -233,6 +233,12 @@ CSV_COLUMNS: tuple[str, ...] = (
     # k_eff（1 ＝ 割っていない）。掛けた行（7.5 km/h 以上のアクセルの C10 の行）だけ・off は空欄
     "p_local_ratio",
     "p_gain_div",
+    # 2026-11-30 ProblemReport_20261130 段3（forward_map.cross_pedal_enabled）:
+    # cross_active ＝ 大きな偏差で反対のペダルへ移った周期 +1（アクセルへ）・−1（ブレーキへ）・
+    # 移っていない 0（off は空欄）／cross_pred_dev_kmh ＝ 移っている間に戻す判断へ使った
+    # 先読みの偏差 p [km/h]（移っていない周期・off は空欄）
+    "cross_active",
+    "cross_pred_dev_kmh",
     # 2026-11-16 段11: 一時停止中の行は 1（それ以外は 0）。一時停止の行は section も
     # MODE_DRIVE_PAUSE のように末尾に _PAUSE が付き、MODE_DRIVE を数える KPI・レポートから外れる
     "paused",
@@ -313,6 +319,9 @@ class DriveSample:
     d_accel_meas_kmhs: float | None = None  # 同 段4: D に使った実測の加速度
     p_local_ratio: float | None = None  # 20261109 段9: 定速の保持から測った局所の効きの倍率
     p_gain_div: float | None = None  # 同 段9: P の加速度を割った量 k_eff
+    # 20261130 段3: 反対のペダルへ移った周期 +1 アクセル・−1 ブレーキ・他 0
+    cross_active: int | None = None
+    cross_pred_dev_kmh: float | None = None  # 同: 戻す判断に使った先読みの偏差
     ff_switch_lead_s: float | None = None  # 段5-5c: 切り替えの先読みの追加の秒数（なしは None）
     paused: int = 0  # 段11: 一時停止中の行なら 1
 
@@ -435,6 +444,8 @@ class SessionLog:
         d_accel_meas_kmhs: float | None = None,
         p_local_ratio: float | None = None,
         p_gain_div: float | None = None,
+        cross_active: int | None = None,
+        cross_pred_dev_kmh: float | None = None,
         paused: int = 0,
     ) -> DriveSample:
         elapsed = self.elapsed_s()
@@ -504,6 +515,8 @@ class SessionLog:
             d_accel_meas_kmhs=d_accel_meas_kmhs,
             p_local_ratio=p_local_ratio,
             p_gain_div=p_gain_div,
+            cross_active=cross_active,
+            cross_pred_dev_kmh=cross_pred_dev_kmh,
             paused=paused,
         )
         self.samples.append(sample)
@@ -730,6 +743,8 @@ def write_csv(samples: Sequence[DriveSample], path: Path) -> None:
                 _fmt(s.d_accel_meas_kmhs),
                 _fmt(s.p_local_ratio),
                 _fmt(s.p_gain_div),
+                "" if s.cross_active is None else str(s.cross_active),
+                _fmt(s.cross_pred_dev_kmh),
                 str(int(s.paused)),
             ])
 

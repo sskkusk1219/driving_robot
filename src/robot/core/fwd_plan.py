@@ -2936,6 +2936,33 @@ def _is_stop_side(side: Any) -> Any:
     return (side == SIDE_STOP) | (side == SIDE_STOP_RELEASE)
 
 
+def _extrapolate_beyond_edge(
+    table: ForwardTable,
+    row_kmh: float,
+    u: float,
+    a_req: float,
+    *,
+    is_accel: bool,
+    launch: bool,
+    stop: bool,
+) -> float:
+    """表の端を超える要る加速度を、端から比例で深く踏む u [%。min からの量] を返す
+    （2026-12-01 ProblemReport_20261130 6c・6f。`coast_assist_effort_detail` と
+    `deviation_offset_detail` で共通）。
+
+    invert が端の u を返した（要る加速度 a_req が端の加速度 a_edge の先）とき、端の u_edge・
+    a_edge・u=0 の加速度 a0 から平均の効き g ＝ u_edge ÷ (a_edge − a0) を出し、
+    u ＝ u_edge ＋ g × (a_req − a_edge) とする。端の内側・u_edge ＝ 0・g が正で測れない
+    ときは u をそのまま返す。"""
+    a_edge = float(table.accel(row_kmh, u, launch=launch, stop=stop))
+    a0 = float(table.accel(row_kmh, 0.0, launch=launch, stop=stop))
+    den = a_edge - a0
+    beyond = a_req > a_edge + 1e-6 if is_accel else a_req < a_edge - 1e-6
+    if beyond and abs(u) > 1e-6 and abs(den) > 1e-6 and u / den > 0.0:
+        return u + (u / den) * (a_req - a_edge)
+    return u
+
+
 def deviation_offset(table: ForwardTable, **kwargs: Any) -> float:
     """`deviation_offset_detail` の上乗せ後 effort [%] だけ返す（引数は同じ）。"""
     return deviation_offset_detail(table, **kwargs)[0]
@@ -2961,6 +2988,7 @@ def deviation_offset_detail(
     release_peak_u_pct: float | None = None,
     integral_kmhs: float = 0.0,
     p_gain_div: float = 1.0,
+    extrapolate_max_pct: float | None = None,
 ) -> tuple[float, bool]:
     """C10: 開度の列の 1 行（effort）に、偏差の分だけ上乗せした effort [%] を返す（段2p）。
 
@@ -3008,6 +3036,13 @@ def deviation_offset_detail(
       dev ÷ τ だけをこれで割る（≧ 1。局所の効きの倍率で P を弱める）。I（integral_kmhs）・DOB
       （dob_kmhs）は今のまま。`gain_ratio` は P＋I＋DOB の全部を割るので別。既定 1.0 は
       今までと同じ出力。
+    - extrapolate_max_pct（2026-12-01 ProblemReport_20261130 6f。
+      `forward_map.c10_extrapolate_table_edge`。
+      既定 None ＝ 今までと同じ出力）: 偏差を足した要る加速度が表の端を超えて invert が端の u を
+      返したとき、その先を `_extrapolate_beyond_edge`（平均の効き g で比例）で深く踏む
+      （基準の u0 と引き直しの u1 の両方。差が偏差の分だけになる）。
+      effort の大きさはこの値（そのペダルの最大開度 [%]）で止める
+      （呼び出し側は abs(戻り値) ≧ この値 を「深く切られた」として I に知らせる）。
     """
     if flag in (FLAG_COAST, FLAG_STOP, FLAG_PREPOS) or effort == 0.0:
         return effort, False
@@ -3020,6 +3055,16 @@ def deviation_offset_detail(
     u0, _ = table.invert(ref_kmh, need_kmhs, launch=launch, stop=stop)
     u1, _ = table.invert(row_kmh, need_kmhs + d_a - dob_kmhs, launch=launch, stop=stop)
     u0, u1 = float(u0), float(u1)
+    if extrapolate_max_pct is not None:
+        # 基準の u0 も同じ規則で伸ばす（要る加速度そのものが表の端の先の行で、偏差 0 なのに
+        # u1 だけ伸びて踏み増すのを防ぐ。差 u1 − u0 が偏差の分だけになる）
+        u0 = _extrapolate_beyond_edge(
+            table, ref_kmh, u0, need_kmhs, is_accel=is_accel, launch=launch, stop=stop,
+        )
+        u1 = _extrapolate_beyond_edge(
+            table, row_kmh, u1, need_kmhs + d_a - dob_kmhs,
+            is_accel=is_accel, launch=launch, stop=stop,
+        )
     if (
         release_peak_u_pct is not None and release_peak_u_pct < 0.0 and not is_accel
         and not launch and not stop and table.release_grid is not None
@@ -3041,7 +3086,10 @@ def deviation_offset_detail(
         new, clamped = max(raw, accel_min_pct), raw < accel_min_pct
     else:
         new, clamped = min(raw, -brake_min_pct), raw > -brake_min_pct
-    return float(np.clip(new, -EFFORT_LIMIT_PCT, EFFORT_LIMIT_PCT)), clamped
+    limit = EFFORT_LIMIT_PCT
+    if extrapolate_max_pct is not None:
+        limit = min(limit, float(extrapolate_max_pct))
+    return float(np.clip(new, -limit, limit)), clamped
 
 
 def coast_assist_effort(table: ForwardTable, **kwargs: Any) -> float:
@@ -3065,6 +3113,7 @@ def coast_assist_effort_detail(
     onset_u_pct: float | None = None,
     side: int | None = None,
     integral_kmhs: float = 0.0,
+    extrapolate_max_pct: float | None = None,
 ) -> tuple[float, bool, bool]:
     """C12: 惰行の行で補助に使うペダルの effort [%] を返す（段2r。正＝アクセル・負＝ブレーキ）。
 
@@ -3083,16 +3132,24 @@ def coast_assist_effort_detail(
     `low_speed_sides`。
     integral_kmhs（2026-11-01 ProblemReport_20261101_低速へIを広げる 段1 案C）: C10 の偏差の積分 I
     の加速度 a_I [km/h/s]。偏差の項に足す（既定 0 ＝ 今と同じ）。
+    extrapolate_max_pct（2026-12-01 ProblemReport_20261130 6c。既定 None ＝ 今と同じ）: 要る加速度が
+    表の端を超えて invert が端の u を返したとき、その先を比例で深く踏む。端の u_edge・端の加速度
+    a_edge・u=0 の加速度 a0 から平均の効き g ＝ u_edge ÷ (a_edge − a0) [% ÷ km/h/s] を出し、
+    u ＝ u_edge ＋ g × (要る加速度 − a_edge) とする（g が正で測れないときは伸ばさない）。
+    effort の大きさはこの値（最大開度 [%]）で止める。
     戻り値は (effort, 浅く切られたか, 深く切られたか)。浅く切られた ＝ u が効き始めの下限
     （floor。floor なしは 0 ＝ 反対の符号で min に止めた）に届かなかった。
     深く切られた ＝ 上限 100%。
     """
     launch, stop = _side_flags(table, side, need_kmhs, ref_kmh, stops_ahead)
     d_a = dev_kmh / tau_s if tau_s > 0.0 else 0.0
-    u1, _ = table.invert(
-        row_kmh, need_kmhs + d_a + integral_kmhs - dob_kmhs, launch=launch, stop=stop
-    )
+    a_req = need_kmhs + d_a + integral_kmhs - dob_kmhs
+    u1, _ = table.invert(row_kmh, a_req, launch=launch, stop=stop)
     u = float(u1)
+    if extrapolate_max_pct is not None:
+        u = _extrapolate_beyond_edge(
+            table, row_kmh, u, a_req, is_accel=is_accel, launch=launch, stop=stop
+        )
     floor = 0.0 if onset_u_pct is None or not np.isfinite(onset_u_pct) else float(onset_u_pct)
     if is_accel:
         effort = accel_min_pct + max(u, floor, 0.0)
@@ -3100,8 +3157,11 @@ def coast_assist_effort_detail(
         effort = -(brake_min_pct + max(-u, floor, 0.0))
     amount = u if is_accel else -u
     shallow_cut = amount < floor
-    deep_cut = abs(effort) >= EFFORT_LIMIT_PCT - 1e-9
-    return float(np.clip(effort, -EFFORT_LIMIT_PCT, EFFORT_LIMIT_PCT)), shallow_cut, deep_cut
+    limit = EFFORT_LIMIT_PCT
+    if extrapolate_max_pct is not None:
+        limit = min(limit, float(extrapolate_max_pct))
+    deep_cut = abs(effort) >= limit - 1e-9
+    return float(np.clip(effort, -limit, limit)), shallow_cut, deep_cut
 
 
 def _pre_opening(
