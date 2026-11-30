@@ -882,3 +882,25 @@ async def test_send_button_skips_cmd_lock_and_hold_writes_button_row_at_end(tmp_
     assert [(c["button"], c["action"]) for c in sent] == [("D", "down"), ("D", "up")]
     await mgr.stop()
     await mgr.wait_idle(15)
+
+
+async def test_last_init_steps_kept_after_other_job(tmp_path: Path) -> None:
+    mgr = await make_ready(tmp_path)
+    steps = mgr.snapshot()["last_init_steps"]
+    assert steps and all({"key", "label", "status"} <= set(x) for x in steps)
+    await mgr.start_mode_drive("v1", "m", "WLTP")
+    await mgr.wait_idle(30)
+    assert mgr.snapshot()["last_init_steps"] == steps  # 別のジョブが終わっても残る
+
+
+async def test_last_init_steps_not_updated_by_failed_init(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_INIT_EXIT", "4")
+    mgr = make_manager(tmp_path)
+    await mgr.start_init_only("v1")
+    await mgr.wait_idle(30)
+    assert mgr.initialized is False and mgr.snapshot()["last_init_steps"] == []
+    mgr._last_init_steps = [{"key": "a", "label": "a", "status": "done"}]  # noqa: SLF001  成功済みの記録がある状態
+    await wait_until(lambda: mgr._runner is None)  # noqa: SLF001
+    await mgr.start_init_only("v1")
+    await mgr.wait_idle(30)
+    assert mgr.initialized is False and mgr.snapshot()["last_init_steps"] == [{"key": "a", "label": "a", "status": "done"}]

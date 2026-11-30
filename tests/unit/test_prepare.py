@@ -138,13 +138,13 @@ async def test_cancel_stops_plan_process_and_removes_files(tmp_path: Path) -> No
     mgr, plan_log, _ = await make(tmp_path, "hang")
     prep = await mgr.start_prepare_mode("v1", "mid", "WLTP")
     for _ in range(100):  # 計画プロセスが起動するまで
-        if prep.proc is not None and lines(plan_log):
+        if prep.procs and lines(plan_log):
             break
         await asyncio.sleep(0.05)
-    proc = prep.proc
-    assert proc is not None
+    procs = list(prep.procs)
+    assert len(procs) == 1
     await mgr.cancel_prepare()
-    assert proc.returncode is not None and mgr.prepare is None and not prep.plan_dir.exists()
+    assert all(p.returncode is not None for p in procs) and not prep.procs and mgr.prepare is None and not prep.plan_dir.exists()
     assert await mgr.cancel_prepare() is False  # 無ければ何もしない
     await mgr.start_init_only("v1")  # 取り消した後は始められる
     await mgr.wait_idle(15)
@@ -195,7 +195,7 @@ async def test_sequence_prepare_plans_distinct_modes_once_and_skips_pre_check_af
     prep = await mgr.start_prepare_sequence("v1", "seq1", "SEQ", steps, 1)
     assert prep.total == 2  # 違うモードごとに 1 回
     await wait_state(mgr, jm.PREP_READY)
-    assert prep.done == 2 and sorted(lines(plan_log)) == ["UDDS", "WLTP"] and lines(plan_log)[0] == "WLTP"
+    assert prep.done == 2 and sorted(lines(plan_log)) == ["UDDS", "WLTP"] 
     state, job_id = await mgr.prepare_go()
     assert state == "started" and job_id and mgr.snapshot()["prepare"] is None
     seq = mgr.sequence
@@ -286,3 +286,81 @@ async def test_api_prepare_cancel_and_404(client: AsyncClient) -> None:
     assert (await client.post("/api/v1/drive/prepare/cancel")).json() == {"status": "cancelled"}
     assert (await client.get("/api/v1/drive/status")).json()["prepare"] is None
     assert (await client.post("/api/v1/drive/prepare/go")).status_code == 409  # 準備が無い
+
+
+# ── 計画プロセスの並列 ────────────────────────────────────────
+
+CONC_SCRIPT = (
+    "import sys,time,pathlib;out,mode,log=sys.argv[1:4];"
+    "f=pathlib.Path(log);f.open('a').write('s\\n');time.sleep(0.5);f.open('a').write('e\\n');"
+    "p=pathlib.Path(out);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b'x')"
+)
+
+
+def make_parallel(tmp_path: Path, script: str, log: Path) -> jm.JobManager:
+    return jm.JobManager(
+        vehicles_dir=tmp_path / "vehicles", common_path=tmp_path / "c.yaml", recorder=FakeRecorder(),
+        command_factory=lambda vehicle_id: [sys.executable, FAKE_SERVE, str(runner_log(tmp_path)), "0"],
+        plan_command_factory=lambda v, mode, out: [sys.executable, "-c", script, str(out), mode, str(log)],
+        kill_timeout_s=5.0,
+    )
+
+
+def seq_steps(names: list[str]) -> list[jm.PlannedStep]:
+    return [jm.PlannedStep("mode", f"m{i}", n, 1, mode_id=f"m{i}") for i, n in enumerate(names)]
+
+
+async def test_sequence_prepare_runs_plans_in_parallel_up_to_max(tmp_path: Path) -> None:
+    log = tmp_path / "conc.log"
+    mgr = make_parallel(tmp_path, CONC_SCRIPT, log)
+    await mgr.start_init_only("v1")
+    await mgr.wait_idle(30)
+    names = ["A", "B", "C", "D", "E"]
+    prep = await mgr.start_prepare_sequence("v1", "seq", "SEQ", seq_steps(names), 1)
+    peak = 0
+    for _ in range(400):
+        ev = lines(log)
+        peak = max(peak, ev.count("s") - ev.count("e"))
+        if prep.state == jm.PREP_READY:
+            break
+        await asyncio.sleep(0.02)
+    assert prep.state == jm.PREP_READY and prep.done == 5
+    assert 1 < peak <= jm.PLAN_PARALLEL_MAX
+    assert {m: Path(f).name for m, f in prep.plan_files.items()} == {n: f"{i}.pkl" for i, n in enumerate(names, 1)}
+    await mgr.cancel_prepare()
+
+
+async def test_sequence_prepare_one_failure_stops_others(tmp_path: Path) -> None:
+    mgr, plan_log, _ = await make(tmp_path)
+    # B だけ失敗、A・C は居座る（hang）。fake_plan は挙動を引数で受けるのでモード名で振り分ける
+    def factory(vehicle: str, mode: str, out: Path) -> list[str]:
+        return [sys.executable, FAKE_PLAN, str(out), mode, "fail" if mode == "B" else "hang", str(plan_log)]
+    mgr._plan_command = factory  # type: ignore[assignment]  # noqa: SLF001
+    prep = await mgr.start_prepare_sequence("v1", "seq", "SEQ", seq_steps(["A", "B", "C"]), 1)
+    procs: list[Any] = []
+    for _ in range(100):
+        procs = list(prep.procs) or procs
+        if len(lines(plan_log)) == 3:
+            procs = list(prep.procs)
+            break
+        await asyncio.sleep(0.05)
+    await wait_state(mgr, jm.PREP_ERROR)
+    assert "「B」" in (prep.message or "") and not prep.plan_dir.exists()
+    assert not prep.procs
+    assert all(p.returncode is not None for p in procs)
+
+
+async def test_sequence_prepare_cancel_stops_all_plan_processes(tmp_path: Path) -> None:
+    mgr, plan_log, _ = await make(tmp_path, "hang")
+    prep = await mgr.start_prepare_sequence("v1", "seq", "SEQ", seq_steps(["A", "B", "C", "D"]), 1)
+    for _ in range(100):
+        if len(prep.procs) == jm.PLAN_PARALLEL_MAX and len(lines(plan_log)) == jm.PLAN_PARALLEL_MAX:
+            break
+        await asyncio.sleep(0.05)
+    procs = list(prep.procs)
+    assert len(procs) == jm.PLAN_PARALLEL_MAX
+    await mgr.cancel_prepare()
+    assert all(p.returncode is not None for p in procs) and not prep.procs
+    assert mgr.prepare is None and not prep.plan_dir.exists()
+    await asyncio.sleep(0.3)
+    assert len(lines(plan_log)) == jm.PLAN_PARALLEL_MAX  # 4 本目は起動されない

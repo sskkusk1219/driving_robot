@@ -1405,3 +1405,32 @@ def test_side_taper_floor_is_applied_last_for_launch() -> None:
     # 深いブレーキ（|u| > 2・低速）の発進側は 0 以下に頭打ち（寄せた値が正でも）
     assert fl.accel(1.0, -6.0, launch=True) <= 0.0
     assert fl.invert(1.0, -1.0, launch=True)[0] >= -2.0 - 1e-9
+
+
+def test_scalar_shortcut_equals_array_path() -> None:
+    """1 点（スカラー・要素 1 個の配列）の近道は、同じ点を 2 点の配列で引いた結果と == で一致する
+    （端・格子点ちょうど・範囲外を含む。grid_accel・戻し量あり・accel の全部）。"""
+    tb = release_table()
+    tb.meta["release_max_pct"] = 8.0
+    rng = np.random.default_rng(3)
+    vs = np.concatenate([[-30.0, 0.0, 25.0, 50.0, 100.0, 140.0], rng.uniform(-10.0, 130.0, 60)])
+    us = np.concatenate([[-25.0, -20.0, -0.5, 0.0, 0.5, 20.0, 30.0], rng.uniform(-24.0, 24.0, 60)])
+    rs = np.concatenate([[-1.0, 0.0, 1.0, 8.0, 12.0], rng.uniform(0.0, 10.0, 60)])
+    n = 100
+    v = rng.choice(vs, n)
+    u = rng.choice(us, n)
+    r = rng.choice(rs, n)
+    for kw in ({}, {"release": r}, {"accel_release": r}):
+        both = {k: np.r_[x, x] for k, x in kw.items()}
+        arr = np.asarray(tb.accel(np.r_[v, v], np.r_[u, u], **both))
+        for i in range(n):
+            one = {k: float(x[i]) for k, x in kw.items()}
+            s = tb.accel(float(v[i]), float(u[i]), **one)
+            assert isinstance(s, float)
+            assert s == arr[i]
+            one1 = {k: np.array([x[i]]) for k, x in kw.items()}
+            s1 = tb.accel(np.array([v[i]]), np.array([u[i]]), **one1)
+            assert isinstance(s1, np.ndarray) and s1.shape == (1,)
+            assert s1[0] == arr[i]
+    # NaN は今までの経路（配列版）と同じく NaN
+    assert np.isnan(tb.accel(float("nan"), 1.0))

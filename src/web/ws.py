@@ -91,6 +91,15 @@ async def realtime_ws(ws: WebSocket) -> None:
             lock.on_disconnect(ws)
 
 
+def _init_steps_source(job: dict | None, snap: dict) -> list[dict]:
+    """配信する init_steps。実行中のジョブにあればそれ、無くて初期化済みなら最後に成功した初期化の項目。"""
+    if job and job["init_steps"]:
+        return job["init_steps"]
+    if snap.get("initialized"):
+        return snap.get("last_init_steps") or []
+    return []
+
+
 async def broadcast_loop(app: Starlette) -> None:
     """JobManager の状態（ランナーのイベントから作った robot_state・車速・基準・開度・init_steps）と UPS を配信する。
 
@@ -117,7 +126,7 @@ async def broadcast_loop(app: Starlette) -> None:
 
         init_steps = [
             InitStepSchema(key=s["key"], label=s["label"], status=s["status"])
-            for s in (job["init_steps"] if job else [])
+            for s in _init_steps_source(job, snap)
         ]
 
         ups_battery_pct: float | None = None
@@ -147,7 +156,14 @@ async def broadcast_loop(app: Starlette) -> None:
             ups_on_battery,
             tuple((s.key, s.status) for s in init_steps),
             (job["phase"], job["step"], job["sample"] and job["sample"].get("section")) if job else None,
-            (job["paused"], len(job["button_events"]), job["dev_stats"] and job["dev_stats"]["n"]) if job else None,
+            (
+                job["paused"],
+                len(job["button_events"]),
+                sum(1 for e in job["button_events"] if e.get("end_s") is not None),  # 離した押下の数（帯の伸びを止める）
+                job["dev_stats"] and job["dev_stats"]["n"],
+            )
+            if job
+            else None,
             (snap["sequence"]["run_no"], snap["sequence"]["state"]) if snap["sequence"] else None,
             snap["initialized"],
             (prepare["id"], prepare["state"], prepare["done"], prepare["message"]) if prepare else None,

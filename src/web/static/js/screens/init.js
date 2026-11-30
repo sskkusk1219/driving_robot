@@ -18,17 +18,20 @@ const FALLBACK_INIT_STEPS = [
   { key: 'home',   label: 'アクチュエータ初期位置 (原点復帰)',    status: 'pending' },
 ];
 
+// 機器の有無（GET /drive/status の devices）。画面を離れて戻ったとき、fetch の返事が来るまで「—」にしないため覚えておく
+let cachedDevices = null;
+
 function InitScreen() {
   const { useState, useContext } = React;
   const { robotState, realtimeData, apiFetch, activeProfileId, setNav } = useContext(window.AppContext);
 
   const [loading, setLoading] = useState(false);
   const [dismissedJobId, setDismissedJobId] = useState(null);
-  const [devices, setDevices] = useState(null);
+  const [devices, setDevices] = useState(cachedDevices);
 
   const liveJobId = realtimeData?.job?.job_id ?? null;
   React.useEffect(() => {
-    apiFetch('GET', '/api/v1/drive/status').then(d => { if (d?.devices) setDevices(d.devices); });
+    apiFetch('GET', '/api/v1/drive/status').then(d => { if (d?.devices) { cachedDevices = d.devices; setDevices(d.devices); } });
   }, [activeProfileId, liveJobId]);
   const initialized = realtimeData?.initialized;
 
@@ -44,7 +47,11 @@ function InitScreen() {
   const lastInitFailed = lastJob?.kind === 'init_only' && lastJob.exit_code != null && lastJob.exit_code !== 0;
   // 直前のジョブが初期化（init_only）のときだけ、その init_steps で各項目を出す（走行など別のジョブの後は「—」のまま）
   const lastStepsUsable = lastJob?.kind === 'init_only' && !!lastJob?.init_steps?.length && (initialized !== false || lastInitFailed);
+  // 初期化済み（initialized === true）なら、WebSocket の init_steps（サーバーが覚えている最後に成功した初期化の項目）で ✓ を出す。
+  // GET /drive/status の返事を待たず、別のジョブ（走行など）の後でも ✓ のまま
+  const wsSteps = initialized === true && realtimeData?.init_steps?.length ? realtimeData.init_steps : null;
   const fromJob = (liveJob?.init_steps?.length ? liveJob.init_steps : null)
+    ?? wsSteps
     ?? (lastStepsUsable ? lastJob.init_steps : null);
   const hidingLast = !liveJob && initialized === false && lastJob?.kind === 'init_only' && !!lastJob?.init_steps?.length && !lastStepsUsable;
   // 接続と Modbus 操作権は 1 項目にまとめて見せる（段 V。表示だけ。ランナーの項目は変えない）
