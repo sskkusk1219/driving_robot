@@ -42,7 +42,7 @@ from typing import Any
 import numpy as np
 from sklearn.isotonic import IsotonicRegression
 
-from tests.research.fwd_data import (
+from src.robot.core.fwd_data import (
     FINE_SPEED_STEP_KMH,
     STOP_SPEED_KMH,
     Breakaway,

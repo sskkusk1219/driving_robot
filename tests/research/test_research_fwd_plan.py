@@ -4075,3 +4075,74 @@ def test_hf_divide_accel_fast_cap_limits_step() -> None:
     assert np.abs(out - effort).max() <= 1.0 * (1 - 1 / 3) + 1e-9
     free = hf_divide_accel(effort, ref, div, np.ones_like(t), **kw)
     assert np.abs(free - effort).max() > 3.0  # 上限なしなら段が大きく変わる
+
+
+def _coast_ex(t, *, is_accel, dev, **kw):
+    return coast_assist_effort_detail(
+        t, is_accel=is_accel, need_kmhs=-2.5, ref_kmh=50.0, row_kmh=50.0, dev_kmh=dev,
+        tau_s=1.0, accel_min_pct=AD, brake_min_pct=BD, **kw,
+    )
+
+
+def test_coast_assist_extrapolate_goes_deeper_beyond_table_edge_and_clips() -> None:
+    # 2026-12-01 6c: 表の端（u=±30）を超える要る加速度は比例で深く踏む。上限は最大開度
+    t = linear_table()
+    # ブレーキ: 端の加速度 a_edge は −2.5 ＋ ... ではなく 50km/h の行で −2.5 − 0.6×30 ＝ −20.5
+    # → 偏差 −20 km/h・τ=1 で要る加速度 −22.5（端より 2.0 深い）→ 追加の u ＝ 2.0 ÷ 0.6
+    base = _coast_ex(t, is_accel=False, dev=-20.0)
+    ext = _coast_ex(t, is_accel=False, dev=-20.0, extrapolate_max_pct=80.0)
+    assert base[0] == pytest.approx(-(BD + 30.0))  # 今まで: 端で止まる
+    assert ext[0] == pytest.approx(-(BD + 30.0 + 2.0 / BRAKE_SLOPE))
+    # もっと深い偏差でも比例（端の先の効きの傾き ＝ 平均の効き）
+    ext2 = _coast_ex(t, is_accel=False, dev=-30.0, extrapolate_max_pct=80.0)
+    assert ext2[0] == pytest.approx(-(BD + 30.0 + 12.0 / BRAKE_SLOPE))
+    # 最大開度で止まる
+    ext3 = _coast_ex(t, is_accel=False, dev=-90.0, extrapolate_max_pct=40.0)
+    assert ext3[0] == pytest.approx(-40.0) and ext3[2]
+    # アクセル: 50km/h の行の端 a ＝ −2.5 ＋ 0.3×30 ＝ 6.5 より要る加速度 6.5＋3 → 追加 3 ÷ 0.3
+    a_ext = _coast_ex(t, is_accel=True, dev=12.0, extrapolate_max_pct=80.0)
+    assert a_ext[0] == pytest.approx(AD + 30.0 + (-2.5 + 12.0 - 6.5) / ACCEL_SLOPE, abs=0.2)
+    # 範囲内の要る加速度は変わらない
+    for acc, dev in ((True, 2.0), (False, -2.0)):
+        assert _coast_ex(t, is_accel=acc, dev=dev, extrapolate_max_pct=80.0) == _coast_ex(
+            t, is_accel=acc, dev=dev
+        )
+    # None は今と同じ
+    assert _coast_ex(t, is_accel=False, dev=-90.0) == _coast_ex(
+        t, is_accel=False, dev=-90.0, extrapolate_max_pct=None
+    )
+
+
+def _dev_ex(t, *, effort, need, dev, **kw):
+    return deviation_offset_detail(
+        t, effort=effort, flag=FLAG_MEASURED, need_kmhs=need, ref_kmh=50.0, row_kmh=50.0,
+        dev_kmh=dev, tau_accel_s=1.0, tau_brake_s=1.0, accel_min_pct=AD, brake_min_pct=BD, **kw,
+    )
+
+
+def test_deviation_offset_extrapolate_goes_deeper_beyond_table_edge_and_clips() -> None:
+    # 2026-12-01 6f: C10 の表の引き直しも、端（u=±30）の先は平均の効きで比例して深く踏む
+    t = linear_table()
+    # ブレーキ: 要る加速度 −2.5 ＋ (−20) ＝ −22.5 は端の加速度 −20.5 より 2.0 深い
+    base = _dev_ex(t, effort=-15.0, need=-2.5, dev=-20.0)
+    ext = _dev_ex(t, effort=-15.0, need=-2.5, dev=-20.0, extrapolate_max_pct=80.0)
+    assert ext[0] == pytest.approx(base[0] - 2.0 / BRAKE_SLOPE)
+    # もっと深い偏差でも比例
+    base2 = _dev_ex(t, effort=-15.0, need=-2.5, dev=-30.0)
+    ext2 = _dev_ex(t, effort=-15.0, need=-2.5, dev=-30.0, extrapolate_max_pct=80.0)
+    assert ext2[0] == pytest.approx(base2[0] - 12.0 / BRAKE_SLOPE)
+    # 最大開度で止まる（呼び出し側はこれを「深く切られた」と読む）
+    ext3 = _dev_ex(t, effort=-15.0, need=-2.5, dev=-30.0, extrapolate_max_pct=40.0)
+    assert ext3[0] == pytest.approx(-40.0)
+    # アクセル: 端の加速度 −2.5 ＋ 0.3×30 ＝ 6.5 より要る加速度 9.5 は 3.0 深い
+    a_base = _dev_ex(t, effort=10.0, need=-2.5, dev=12.0)
+    a_ext = _dev_ex(t, effort=10.0, need=-2.5, dev=12.0, extrapolate_max_pct=80.0)
+    assert a_ext[0] == pytest.approx(a_base[0] + 3.0 / ACCEL_SLOPE, abs=0.2)
+    assert a_ext[0] > a_base[0]
+    # 表の範囲内の要る加速度は変わらない
+    for eff, dev in ((10.0, 2.0), (-15.0, -2.0)):
+        assert _dev_ex(t, effort=eff, need=-2.5, dev=dev, extrapolate_max_pct=80.0) == _dev_ex(
+            t, effort=eff, need=-2.5, dev=dev
+        )
+    # None は今と同じ（引数を渡さないのと同じ出力）
+    assert _dev_ex(t, effort=-15.0, need=-2.5, dev=-30.0, extrapolate_max_pct=None) == base2

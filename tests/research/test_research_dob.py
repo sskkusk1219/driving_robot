@@ -352,3 +352,24 @@ def test_recent_peak_brake_is_min_u_in_window_before_now() -> None:
     acc.update(t=0.0, speed_kmh=50.0, u_now=5.0, governed=False, at_limit_now=False,
                launch=False, stop=True)  # 推定は更新しない（履歴だけ）
     assert acc.recent_peak_brake(0.1) is None
+
+
+def test_reset_zeroes_estimates_and_restarts_cleanly() -> None:
+    # 2026-12-01 6b: 推定値・更新回数・履歴・前周期の車速を捨てる（表・Tq・遅れは残す）
+    obs = _obs(tq_a=1.0)
+    t, v = _run(obs, 40, u=10.0, extra=0.5)
+    obs.d_brake = 26.7
+    obs.d_accel_low = 1.0
+    obs.d_brake_low = -1.0
+    assert obs.d_accel != 0.0 and obs.n_accel > 0
+    obs.reset()
+    assert (obs.d_accel, obs.d_brake, obs.d_accel_low, obs.d_brake_low) == (0.0, 0.0, 0.0, 0.0)
+    assert obs.n_accel == obs.n_brake == obs.n_accel_low == obs.n_brake_low == 0
+    assert obs.tq_accel_s == 1.0 and obs.lag_accel_s == 0.0
+    # 次の 1 周期目は前の車速が無いので更新しない。その後は同じように更新する
+    assert (
+        obs.update(t=t, speed_kmh=v, u_now=10.0, governed=False, at_limit_now=False,
+                   launch=False, stop=False) is None
+    )
+    _run(obs, 20, u=10.0, extra=0.5, t0=t + DT, v0=v)
+    assert obs.d_accel > 0.0

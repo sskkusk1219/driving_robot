@@ -1204,6 +1204,11 @@ def _prepare_forward_map_plan(
         )
         say(f"  C10（偏差の上乗せ）: {c10_settings_text(ff, fm)}")
         say(f"  C10 の遊びの下限（2026-11-08 段1）: {play_floor_text(fm)}")
+        say(f"  反対のペダルへ移る（2026-11-30 段3）: {cross_pedal_text(fm)}")
+        say(
+            "  C10 の表の端の先を比例で深く踏む（2026-12-01 6f）: "
+            f"{'あり' if fm.c10_extrapolate_table_edge else 'なし'}"
+        )
     if isinstance(ff, DisturbanceObserverFeedforward):
         # 2026-10-18 段2q: Tq ＝ dob_tq_coef × 上の遅れ（C10 の τ と同じ元）。
         # どちらにも無いペダルは None で、そのペダルは DOB を使わない
@@ -1577,17 +1582,22 @@ def split_effort(effort: float, max_accel_pct: float, max_brake_pct: float) -> t
 class DecelGovernor:
     """減速G ガバナー（安全網）。pattern_loop.PatternLoop._update_governor と同じ下げ方の規則。
 
-    ただし「減速が上限を十分下回ったら頭打ちを戻す」解除は pattern_loop だけに入れた
-    （2026-09-13 A6）。こちらの「下限に張り付いて戻らない」穴 B は別課題 2 として残している。
+    「減速が上限を十分下回ったら頭打ちを戻す」解除は pattern_loop に 2026-09-13 A6 で入れ、
+    こちらには 2026-11-30 ProblemReport_20261130 段2 で入れた（`release_frac` が 0 より大きいとき。
+    0 は解除なし ＝ 今までの「下限に張り付いて戻らない」穴 B のまま）。
 
     直近 GOVERNOR_WINDOW_S の車速の傾きで減速度を出し、max_decel_g × GOVERNOR_LIMIT_FRAC 以上なら
     ブレーキ開度を前周期の値で頭打ちにする。超えている間は周期ごとに reduce_step_pct ずつ下げる。
     指令がブレーキでなくなるか、頭打ちより浅くなったら解除する。
+    段2: 減速が limit × release_frac を下回ったら、周期ごとに raise_step_pct ずつ頭打ちを戻し、
+    指令（brake_pct）に届いたら解除する（pattern_loop._next_gov_cap の解除と同じ規則）。
     """
 
     max_decel_g: float
     reduce_step_pct: float
     enabled: bool = True
+    release_frac: float = 0.0  # 0 ＝ 解除しない。0 < x < 1 で、減速が limit × x 未満のとき戻す
+    raise_step_pct: float = 0.5  # 戻すとき 1 周期ごとに上げる量 [%]
     decel_kmhs: float = 0.0  # 直近の減速度（正が減速）
     _hist: deque[tuple[float, float]] = field(default_factory=deque)
     _cap: float | None = None
@@ -1617,6 +1627,13 @@ class DecelGovernor:
                 self._cap = self._last_brake
             else:
                 self._cap = max(0.0, self._cap - self.reduce_step_pct)
+        elif (
+            self._cap is not None and self.release_frac > 0.0
+            and self.decel_kmhs < self.limit_kmhs * self.release_frac
+        ):
+            # 段2: 減速が十分下がったので頭打ちを少しずつ戻し、指令に届いたら外す
+            raised = self._cap + self.raise_step_pct
+            self._cap = None if raised >= brake_pct else raised
         applied = brake_pct if self._cap is None else min(brake_pct, self._cap)
         self._last_brake = applied
         return applied, self._cap is not None
@@ -1887,6 +1904,19 @@ def play_floor_text(fm: Any) -> str:
         f"下限 ＝ min ＋ 効き始め − {fm.preposition_margin_pct:g}%。"
         "求まらなければ pkl の効き始め。ブレーキは 7.5 km/h 未満・保持の場面・発進のブレーキの帯・"
         "停車前の踏み増し・停C の行に掛けない）"
+    )
+
+
+def cross_pedal_text(fm: Any) -> str:
+    """大きな偏差で反対のペダルへ移る規則（forward_map.cross_pedal_enabled。
+    2026-11-30 ProblemReport_20261130 段3）の設定の表示。"""
+    if not fm.cross_pedal_enabled:
+        return "なし"
+    return (
+        f"あり（移る ＝ |偏差| ≥ {fm.cross_pedal_enter_dev_kmh:g} km/h かつ計画のペダルが "
+        "min・下限で止まっている・戻す ＝ 先読みの偏差が移った向きで "
+        f"{fm.cross_pedal_exit_dev_kmh:g} km/h 以内に入るか跨ぐ・停車保持の場面は入らない・"
+        "入るには反対のペダルの先読みの偏差も同じ向きで移る幅を超えていること）"
     )
 
 
@@ -2489,6 +2519,15 @@ class _ModeRun:
     step_release_amount_sum: float = 0.0
     step_release_amount_max: float = 0.0
     step_release_floor_blocked: int = 0  # 戻す条件は満たしたが前の指令が下限以下で戻せなかった周期
+    # 2026-11-30 ProblemReport_20261130 段3（cross_pedal_enabled。off のまま ＝ 今と同じ）
+    _cross_on: bool = False
+    _cross_dir: int = 0  # 反対のペダルへ移っている間 +1 アクセル・−1 ブレーキ・0 移っていない
+    _cross_now: int | None = None  # ログ cross_active
+    _cross_pred_dev: float | None = None  # ログ cross_pred_dev_kmh
+    cross_events_accel: int = 0  # 移り始めた回数
+    cross_events_brake: int = 0
+    cross_cycles_accel: int = 0  # 移っていた周期数
+    cross_cycles_brake: int = 0
     # 2026-10-27 段3 P3・段6 P1・段7 P2 の既定（false のまま ＝ 今と同じ）
     fb_ref0_no_deeper: bool = False
     fb_ref0_cut_cycles: int = 0
@@ -2538,6 +2577,8 @@ class _ModeRun:
             max_decel_g=cfg.vehicle.max_decel_g,
             reduce_step_pct=cfg.mode_drive.governor_reduce_step_pct,
             enabled=cfg.mode_drive.decel_governor,
+            release_frac=cfg.mode_drive.governor_release_frac,
+            raise_step_pct=cfg.mode_drive.governor_raise_step_pct,
         )
         self.accel_standby, self.brake_standby = standby_openings(cfg)
         self.arbiter = PedalArbiter(
@@ -2728,6 +2769,18 @@ class _ModeRun:
                 ),
             }
         self._ho_at_floor = False  # 前の周期の handover の開度が下限にいたか
+        # 2026-11-30 段3: 大きな偏差で反対のペダルへ移る（forward_map.cross_pedal_enabled）。
+        # handover が off でも窓を進める独自の窓（t, CAN 車速, ref_t）を持つ
+        self._cross_on = bool(
+            cfg.forward_map.cross_pedal_enabled and self.c10 is not None
+            and isinstance(self.ff, DeviationForwardFeedforward)
+        )
+        self._cross_win: deque[tuple[float, float, float]] = deque()
+        self._cross_dir = 0
+        self._cross_now = None
+        self._cross_pred_dev = None
+        self.cross_events_accel = self.cross_events_brake = 0
+        self.cross_cycles_accel = self.cross_cycles_brake = 0
         self._ho_now: int | None = None  # ログ coast_handover
         self._ho_p_now: float | None = None  # ログ coast_pred_dev_kmh
         # 段4: 保持の場面の PI（forward_map.hold_pi_enabled）
@@ -3450,6 +3503,8 @@ class _ModeRun:
         self._pf_row = None
         self._ho_now = 0 if self._ho_on else None
         self._ho_p_now = None
+        self._cross_now = 0 if self._cross_on else None  # 段3: 移った周期だけ後で ±1 にする
+        self._cross_pred_dev = None
         if self._stop_pred_tp_s is not None:
             # 段3（停止間際 FB）: 直近の窓の CAN 車速（毎周期更新）
             swin = self._stop_speed_win
@@ -3633,6 +3688,19 @@ class _ModeRun:
                 self._launch_hold_pct = 0.0
         else:
             hold_delta = self._launch_hold_step(t, speed, ff_effort)  # 段8-a（off なら 0）
+        if self._cross_on:
+            # 2026-11-30 段3: 大きな偏差が続き計画のペダルがもう浅くできないとき、
+            # 反対のペダルへ移る。
+            # 計画のペダルの開度には保持の PI（hold_add）・launch_move_hold（hold_delta）も含めて
+            # (b) を見る。移った周期はこの 2 つを足さない（反対のペダルの開度だけにする）
+            c10_effort = self._cross_pedal_row(
+                t, ref_t, speed, ff_effort, c10_effort, hold_scene,
+                extra_pct=hold_add + hold_delta,
+            )
+            if self._cross_now:
+                hold_add = hold_delta = 0.0
+                if self.hold is not None:
+                    self.hold.pi.reset()
         # C10 の上乗せは FF の列（accel_ff・brake_ff・plan_effort）には入れない（作ったずれが
         # 今までと同じ意味で比べられるように）。実際に出す effort にだけ足す
         effort = ff_effort + (c10_effort or 0.0) + pid_effort + hold_delta + hold_add
@@ -3719,16 +3787,9 @@ class _ModeRun:
         if governed:
             self.governor_cycles += 1
         accel, brake = self._apply_interlock(accel, brake)
-        if self.c10_int is not None and self._ci_active:
-            # 段6d: 指令が片足ルール・ガバナーなどで浅く切られたか（min・上限の分は _c10_offset で）
-            if effort < 0.0:
-                shallow = brake < -effort - 0.05
-            else:
-                shallow = accel < effort - 0.05
-            self.c10_int.note_cut(
-                shallow=shallow or governed or self._ci_clamped, deep=self._ci_deep
-            )
-        if self.dob is not None:
+        self._note_integral_cut(effort, accel, brake, governed)
+        if self.dob is not None and not self._cross_now:
+            # 反対のペダルへ移っている周期は更新しない（人のペダルを外乱と学ぶため。6b）
             self._dob_update(t, ref_t, speed, accel, brake, governed, coast_active)
         phase = (
             PHASE_ACCEL if accel > 0.0
@@ -3844,6 +3905,8 @@ class _ModeRun:
                         None if self._pf_row is None or not (self._pf_on or self._ho_on)
                         else (0 if not self._pf_row[2] else (1 if self._pf_row[0] else -1))
                     ),
+                    cross_active=self._cross_now,
+                    cross_pred_dev_kmh=self._cross_pred_dev,
                     coast_handover=self._ho_now,
                     coast_pred_dev_kmh=self._ho_p_now,
                     small_dev_p_kmh=self._sdb_p_kmh,
@@ -4107,6 +4170,13 @@ class _ModeRun:
             and ff_effort < 0.0
         ):
             kwargs["release_peak_u_pct"] = self.dob.recent_peak_brake(t)
+        # 2026-12-01 6f（c10_extrapolate_table_edge）: 表の端の先を比例で深く踏み、使っている
+        # ペダルの最大開度で止める。この kwargs を使う下の呼び出し（P のみ・I 抜き・倍率なし・
+        # 停C）は全部同じ上限になる。無ければ今までと同じ
+        if self.cfg.forward_map.c10_extrapolate_table_edge and ff_effort != 0.0:
+            kwargs["extrapolate_max_pct"] = (
+                v.max_accel_opening_pct if ff_effort > 0.0 else v.max_brake_opening_pct
+            )
         # 段6d: 偏差の積分 I。7.5 km/h 以上の、FF がそのペダルの行だけで貯める。それ以外は 0 に戻す
         # （惰行の行は呼び出し側で補助の有無を見て決める）。P の偏差と同じ dev を足す
         # 2026-11-01 ProblemReport_20261101_低速へIを広げる 段1: 場面の条件（eligible）と車速の条件
@@ -4349,7 +4419,10 @@ class _ModeRun:
             from src.robot.core.fwd_plan import EFFORT_LIMIT_PCT  # noqa: PLC0415
 
             self._ci_clamped = clamped
-            self._ci_deep = abs(new) >= EFFORT_LIMIT_PCT - 1e-9
+            # 6f: 表の端の先を伸ばしているときの上限は最大開度（そこで止まれば深く切られた）
+            ext_max = kwargs.get("extrapolate_max_pct")
+            deep_limit = EFFORT_LIMIT_PCT if ext_max is None else min(EFFORT_LIMIT_PCT, ext_max)
+            self._ci_deep = abs(new) >= deep_limit - 1e-9
             self._ci_kmhs = integral_kmhs
             kwargs["integral_kmhs"] = 0.0
             without_i, _ = deviation_offset_detail(fb_table, dob_kmhs=d_row, **kwargs)
@@ -4473,6 +4546,190 @@ class _ModeRun:
         if floored and self._ci_active:
             self._ci_clamped = True
         return total - ff_effort if floored else c10_effort
+
+    def _note_integral_cut(
+        self, effort: float, accel: float, brake: float, governed: bool
+    ) -> None:
+        """段6d: 指令が片足ルール・ガバナーなどで浅く切られたかを I に知らせる
+        （min・上限の分は _c10_offset で）。
+        2026-11-30 段1（forward_map.c10_integral_cut_fix）: true なら、調停・安全網・ガバナーで
+        指令より浅く出た周期は「深くしたい指令を浅くした」ので深い向きに切られたと知らせる
+        （浅い向きは min・遊びの下限だけ）。false は今までどおり浅い向きに知らせる。"""
+        if self.c10_int is None or not self._ci_active:
+            return
+        if effort < 0.0:
+            shallow = brake < -effort - 0.05
+        else:
+            shallow = accel < effort - 0.05
+        if self.cfg.forward_map.c10_integral_cut_fix:
+            self.c10_int.note_cut(
+                shallow=self._ci_clamped, deep=self._ci_deep or shallow or governed
+            )
+        else:
+            self.c10_int.note_cut(
+                shallow=shallow or governed or self._ci_clamped, deep=self._ci_deep
+            )
+
+    def _cross_p(self, t: float, ref_t: float, speed: float) -> tuple[float | None, float | None]:
+        """段3: 反対のペダルへ移る規則の先読みの偏差 p（アクセル用・ブレーキ用。遅れが測れない
+        ペダルは今の偏差 ref_t − 車速）。作りは `_handover_p` と同じ
+        （窓は decel_stop.slope_window_s の CAN 車速と ref_t の最小二乗の傾き・
+        Tp ＝ ペダルの遅れ ＋ 窓 ÷ 2・窓が 3 点未満は今の偏差）
+        だが、handover が off でも毎周期窓を進める独自の窓を持つ。"""
+        win = self._cross_win
+        win.append((t, speed, ref_t))
+        while win and win[0][0] < t - self.cfg.decel_stop.slope_window_s - 1e-9:
+            win.popleft()
+        dev = ref_t - speed
+        if len(win) < 3:
+            return dev, dev
+        a_meas = fit_slope([w[0] for w in win], [w[1] for w in win])
+        a_ref = fit_slope([w[0] for w in win], [w[2] for w in win])
+        ff = self.ff
+        half = self.cfg.decel_stop.slope_window_s / 2.0
+        out: list[float] = []
+        for lag in (
+            getattr(ff, "dob_lag_accel_s", None), getattr(ff, "dob_lag_brake_s", None)
+        ):
+            if lag is None:
+                out.append(dev)
+            else:
+                out.append(predicted_deviation_current_g(
+                    ref_t, a_ref, speed, a_meas, float(lag) + half
+                ))
+        return out[0], out[1]
+
+    def _cross_pedal_row(
+        self, t: float, ref_t: float, speed: float, ff_effort: float,
+        c10_effort: float | None, hold_scene: int | None, *, extra_pct: float = 0.0,
+    ) -> float | None:
+        """2026-11-30 ProblemReport_20261130 段3（forward_map.cross_pedal_enabled）: 計画の
+        ペダルがもう浅くできないのに偏差が大きいとき、反対のペダルへ移る。戻り値は新しい
+        c10_effort（移っていなければそのまま）。
+        入る: FF ≠ 0・計画の行が惰行・停止・先置きでない・停車保持の場面でない・
+        (a) 計画がアクセルなら ref_t − 車速 ≤ −enter、ブレーキなら ≥ +enter。さらに反対の
+        ペダルの先読みの偏差 p も同じ向きで enter を超えていること（ブレーキへ移るなら
+        p_b ≤ −enter・アクセルへ移るなら p_a ≥ +enter。p が None なら今の偏差 ＝ 追加条件なし。
+        2026-12-01 6e: 戻した直後は p が先に exit の内側へ入るので、今の偏差だけで入り直すと
+        0.05 s ごとに入り切りしていた）・
+        (b) |FF ＋ c10 ＋ extra_pct（保持の PI・launch_move_hold の足し）| が計画のペダルの
+        下限（遊びの下限が掛かっていればその開度、無ければ min）
+        ＋ 0.05% 以内。
+        移っている間: 反対のペダルの開度は「要る加速度 ＋ 偏差 ÷ τ」をそのペダルの表で引いた値
+        （`coast_assist_effort_detail`・遊びの下限つき・I と DOB は使わない）。I は reset・DOB の
+        分は 0・遊びの下限の記録は捨てる。
+        戻す: 反対のペダルの先読みの偏差 p が向きつきで d × p ≤ exit、または計画の行が惰行・停止・
+        先置き・停車保持・FF ＝ 0・FF の向きが反対のペダルと同じになったとき。
+        （2026-12-01 6a: 移った向き d で `d × p ≤ exit` なら戻す。アクセルへ移っていれば
+        p ≤ exit、ブレーキへ移っていれば p ≥ −exit。p が帯 |p| ≤ exit を 1 周期で跨いで
+        反対側へ抜けても戻る。）
+        移る時・戻る時は DOB の推定を reset する（6b。移っている間は DOB を更新しない）。
+        開度の深さ（6c）: 表の端を超える要る加速度は、端から比例で深く踏む（上限は
+        そのペダルの最大開度。`coast_assist_effort_detail` の extrapolate_max_pct）。"""
+        from src.robot.core.fwd_plan import (  # noqa: PLC0415
+            FLAG_COAST,
+            FLAG_PREPOS,
+            FLAG_STOP,
+            coast_assist_effort_detail,
+        )
+
+        p_a, p_b = self._cross_p(t, ref_t, speed)  # 窓は毎周期進める
+        ff = self.ff
+        if c10_effort is None or not isinstance(ff, DeviationForwardFeedforward):
+            self._cross_leave()
+            return c10_effort
+        fm = self.cfg.forward_map
+        v = self.cfg.vehicle
+        plan = ff.plan
+        i = plan.index_at(t)
+        dev = ref_t - speed
+        blocked = (
+            ff_effort == 0.0 or int(plan.flag[i]) in (FLAG_COAST, FLAG_STOP, FLAG_PREPOS)
+            or hold_scene == 1
+        )
+        if self._cross_dir != 0:
+            d = self._cross_dir
+            p = p_a if d > 0 else p_b
+            p = dev if p is None else p
+            if (
+                blocked or (ff_effort > 0.0) == (d > 0) or d * p <= fm.cross_pedal_exit_dev_kmh
+            ):
+                self._cross_leave()
+                return c10_effort
+        else:
+            if blocked:
+                return c10_effort
+            plan_accel = ff_effort > 0.0
+            if (dev > -fm.cross_pedal_enter_dev_kmh) if plan_accel else (
+                dev < fm.cross_pedal_enter_dev_kmh
+            ):
+                return c10_effort
+            # 6e: 反対のペダルの先読みの偏差 p も同じ向きで enter を超えていること
+            p_opp = p_b if plan_accel else p_a
+            p_opp = dev if p_opp is None else p_opp
+            if (p_opp > -fm.cross_pedal_enter_dev_kmh) if plan_accel else (
+                p_opp < fm.cross_pedal_enter_dev_kmh
+            ):
+                return c10_effort
+            if self._pf_row is not None:
+                bottom = abs(self._pf_row[1])
+            else:
+                bottom = v.min_accel_opening_pct if plan_accel else v.min_brake_opening_pct
+            if abs(ff_effort + c10_effort + extra_pct) > bottom + INTERLOCK_TOL_PCT:
+                return c10_effort
+            d = -1 if plan_accel else 1  # 計画がアクセルならブレーキ（−1）へ移る
+        is_acc = d > 0
+        tau = ff.tau_accel_s if is_acc else ff.tau_brake_s
+        if tau is None:
+            self._cross_leave()  # 反対のペダルの遅れが測れていなければ移らない
+            return c10_effort
+        row_kmh = ref_t if ff.deviation_row == "reference" else speed
+        min_pct = v.min_accel_opening_pct if is_acc else v.min_brake_opening_pct
+        onset: float | None = None
+        if self._pf is not None:
+            launch, stop = self._row_sides(plan, i, ref_t, is_acc)
+            fl = self._pf.floor_mag(row_kmh, is_accel=is_acc, launch=launch, stop=stop)
+            if fl is not None:
+                onset = max(fl - min_pct, 0.0)
+        effort = coast_assist_effort_detail(
+            self._fb_table(), is_accel=is_acc, need_kmhs=float(plan.need_accel_kmhs[i]),
+            ref_kmh=ref_t, row_kmh=row_kmh, dev_kmh=dev, tau_s=tau,
+            accel_min_pct=v.min_accel_opening_pct, brake_min_pct=v.min_brake_opening_pct,
+            stops_ahead=bool(plan.stops_ahead[i]) if plan.stops_ahead is not None else False,
+            onset_u_pct=onset, integral_kmhs=0.0, dob_kmhs=0.0,
+            extrapolate_max_pct=(
+                v.max_accel_opening_pct if is_acc else v.max_brake_opening_pct
+            ),
+        )[0]
+        if self._cross_dir == 0:
+            if self.dob is not None:
+                self.dob.reset()  # 移る時: 直前までの推定を持ち込まない（6b）
+            if is_acc:
+                self.cross_events_accel += 1
+            else:
+                self.cross_events_brake += 1
+        self._cross_dir = d
+        if is_acc:
+            self.cross_cycles_accel += 1
+        else:
+            self.cross_cycles_brake += 1
+        self._cross_now = d
+        self._cross_pred_dev = p_a if is_acc else p_b
+        if self.c10_int is not None:
+            self.c10_int.reset()
+        self._ci_active = False
+        self._ci_pct = self._ci_kmhs = 0.0
+        if self.dob is not None:
+            self._dob_effort = 0.0
+        self._pf_row = None
+        return effort - ff_effort
+
+    def _cross_leave(self) -> None:
+        """反対のペダルへ移っていたら戻す（移っている間に学んだ DOB は捨てる。6b）。"""
+        if self._cross_dir != 0:
+            self._cross_dir = 0
+            if self.dob is not None:
+                self.dob.reset()
 
     def _handover_p(
         self, t: float, ref_t: float, speed: float
@@ -5273,6 +5530,11 @@ async def run_mode_drive(
         say(f"  C10 の遊びの下限（段1。{play_floor_text(run.cfg.forward_map)}。"
             "handover の行は設定に関係なく掛ける）: "
             f"{run._pf.stats.summary()}")  # noqa: SLF001
+    if run._cross_on:  # noqa: SLF001
+        p_s = run.interval_s
+        say(f"  反対のペダルへ移る（段3。{cross_pedal_text(run.cfg.forward_map)}）: "
+            f"アクセルへ {run.cross_events_accel} 回・{run.cross_cycles_accel * p_s:.2f}s／"
+            f"ブレーキへ {run.cross_events_brake} 回・{run.cross_cycles_brake * p_s:.2f}s")
     if run.pred is not None:
         say(f"  C13（予測器・車速のフィルタ。{run.pred.settings_text()}）: "
             f"{run.pred.stats.summary()}")

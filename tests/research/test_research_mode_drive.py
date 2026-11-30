@@ -2770,3 +2770,243 @@ async def test_button_plan_press_failure_aborts(tmp_path: Path) -> None:
     )
     await log.close()
     assert not result.completed and "ボタンを押せませんでした" in result.abort_reason
+
+
+# ─── 2026-11-30 ProblemReport_20261130（段1 I の向き・段2 ガバナー解除・段3 反対のペダル）──
+
+
+def test_c10_integral_cut_fix_defaults_off_and_governor_means_deep_cut() -> None:
+    from tests.research.c10_integral import C10Integral
+
+    fm = cfgmod.ForwardMapSection()
+    assert fm.c10_integral_cut_fix is False and fm.cross_pedal_enabled is False
+    for fix, brake_too_fast_accumulates in ((False, True), (True, False)):
+        cfg = cfgmod.load_config(cfgmod.DEFAULT_CONFIG_PATH)
+        cfg.forward_map.c10_integral_cut_fix = fix
+        run = mdmod._ModeRun.__new__(mdmod._ModeRun)  # noqa: SLF001
+        run.cfg = cfg
+        run.c10_int = C10Integral(brake_on=True, accel_on=True, ti_coef=4.0)
+        run._ci_active = True  # noqa: SLF001
+        run._ci_clamped = run._ci_deep = False  # noqa: SLF001
+        # ブレーキの行でガバナーが働き、指令 −30% が −2% に切られた周期
+        run._note_integral_cut(-30.0, 0.0, 2.0, True)  # noqa: SLF001
+        # 速すぎ（dev < 0 ＝ ブレーキを深くする向き）の I は、fix on では貯まらない
+        assert run.c10_int.add(False, -1.0, 0.05) is brake_too_fast_accumulates
+        # 遅すぎ（dev > 0）はその逆（off は貯めない・on は貯める）
+        assert run.c10_int.add(False, 1.0, 0.05) is (not brake_too_fast_accumulates)
+        # 切られていない周期は両方貯まる
+        run._note_integral_cut(-30.0, 0.0, 30.0, False)  # noqa: SLF001
+        assert run.c10_int.add(False, -1.0, 0.05) and run.c10_int.add(False, 1.0, 0.05)
+
+
+def test_decel_governor_release_returns_cap_and_drops_it() -> None:
+    def run_gov(release_frac: float) -> tuple[list[bool], mdmod.DecelGovernor]:
+        gov = mdmod.DecelGovernor(
+            max_decel_g=0.5, reduce_step_pct=2.0, release_frac=release_frac, raise_step_pct=0.5
+        )
+        lim = gov.limit_kmhs
+        t, v, flags = 0.0, 100.0, []
+        for _ in range(40):  # 減速が上限を超え続ける（天井が 30 → 0 まで下がる）
+            applied, g = gov.apply(t, v, 30.0)
+            flags.append(g)
+            t += 0.05
+            v -= 1.5 * lim * 0.05
+        assert gov._cap == 0.0 and applied == 0.0  # noqa: SLF001
+        for _ in range(200):  # 減速が止まる（上限 × 0.7 未満）
+            applied, g = gov.apply(t, v, 30.0)
+            flags.append(g)
+            t += 0.05
+        return flags, gov
+
+    flags_off, gov_off = run_gov(0.0)
+    assert flags_off[-1] is True and gov_off._cap == 0.0  # noqa: SLF001  穴 B: 張り付いたまま
+    flags_on, gov_on = run_gov(0.7)
+    assert flags_on[-1] is False and gov_on._cap is None  # noqa: SLF001
+    # 戻している途中は 0.5% ずつ上がる（指令 30% に届くまで governed のまま）
+    gov = mdmod.DecelGovernor(
+        max_decel_g=0.5, reduce_step_pct=2.0, release_frac=0.7, raise_step_pct=0.5
+    )
+    gov._cap = 10.0  # noqa: SLF001
+    out, g = gov.apply(0.0, 50.0, 30.0)
+    assert (out, g) == (10.5, True)
+
+
+def test_governor_and_cross_config_validation() -> None:
+    cfg = cfgmod.load_config(cfgmod.DEFAULT_CONFIG_PATH)
+    assert cfgmod.validate_config(cfg) == []
+    cfg.forward_map.cross_pedal_exit_dev_kmh = cfg.forward_map.cross_pedal_enter_dev_kmh
+    assert any("cross_pedal" in m for m in cfgmod.validate_config(cfg))
+    cfg = cfgmod.load_config(cfgmod.DEFAULT_CONFIG_PATH)
+    cfg.mode_drive.governor_release_frac = 1.0
+    assert any("governor_release_frac" in m for m in cfgmod.validate_config(cfg))
+    cfg = cfgmod.load_config(cfgmod.DEFAULT_CONFIG_PATH)
+    cfg.mode_drive.governor_raise_step_pct = 0.0
+    assert any("governor_raise_step_pct" in m for m in cfgmod.validate_config(cfg))
+
+
+async def _cross_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool = True
+) -> mdmod._ModeRun:
+    cfg = _c10_cfg(tmp_path)
+    old = cfg.forward_map
+    # yaml の他の機能（停車前の踏み増し・保持の場面など）に依存しないよう、既定値の設定にする
+    cfg.forward_map = cfgmod.ForwardMapSection(
+        deviation_c=old.deviation_c, deviation_row=old.deviation_row,
+        dob_tq_coef=old.dob_tq_coef, cross_pedal_enabled=enabled,
+    )
+    run = await _c10_run_obj(cfg, monkeypatch)
+    run.c10_int = None
+    run._pf = None  # noqa: SLF001
+    run._pf_row = None  # noqa: SLF001
+    run._ci_active = False  # noqa: SLF001
+    run._ci_pct = run._ci_kmhs = 0.0  # noqa: SLF001
+    run._cross_on = enabled  # noqa: SLF001
+    run._cross_win = mdmod.deque()  # noqa: SLF001
+    run._cross_dir = 0  # noqa: SLF001
+    return run
+
+
+def _cross_rows(run: mdmod._ModeRun, accel: bool) -> list[tuple[float, float]]:
+    plan = run.ff.plan
+    return [
+        (float(plan.t_s[k]), float(plan.effort_pct[k]))
+        for k in range(len(plan.t_s))
+        if plan.flag[k] not in (1, 2, 3, 4)
+        and (plan.effort_pct[k] > 5.0 if accel else plan.effort_pct[k] < -5.0)
+    ]
+
+
+async def test_cross_pedal_accel_row_too_fast_moves_to_brake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = await _cross_run(tmp_path, monkeypatch)
+    t, e = _cross_rows(run, True)[3]
+    vmin = run.cfg.vehicle.min_accel_opening_pct
+    c10 = vmin - e  # 計画のペダルが min で止められている（FF ＋ C10 ＝ min）
+    ref = 40.0
+    out = run._cross_pedal_row(t, ref, ref + 2.5, e, c10, 0)  # noqa: SLF001
+    assert out is not None and e + out < 0.0  # ブレーキへ移った
+    assert run._cross_dir == -1 and run._cross_now == -1  # noqa: SLF001
+    assert run.cross_events_brake == 1 and run.cross_cycles_brake == 1
+    # 偏差 1.9 km/h（enter 2.0 未満）では移らない
+    run2 = await _cross_run(tmp_path, monkeypatch)
+    assert run2._cross_pedal_row(t, ref, ref + 1.9, e, c10, 0) == c10  # noqa: SLF001
+    assert run2._cross_dir == 0  # noqa: SLF001
+    # 計画のペダルがまだ浅くできる（FF ＋ C10 が min より深い）なら移らない
+    run3 = await _cross_run(tmp_path, monkeypatch)
+    assert run3._cross_pedal_row(t, ref, ref + 2.5, e, 0.0, 0) == 0.0  # noqa: SLF001
+    # 停車保持の場面（hold_scene 1）では移らない
+    run4 = await _cross_run(tmp_path, monkeypatch)
+    assert run4._cross_pedal_row(t, ref, ref + 2.5, e, c10, 1) == c10  # noqa: SLF001
+    assert run4._cross_dir == 0  # noqa: SLF001
+
+
+async def test_cross_pedal_brake_row_too_slow_moves_to_accel_and_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = await _cross_run(tmp_path, monkeypatch)
+    t, e = _cross_rows(run, False)[3]
+    vmin = run.cfg.vehicle.min_brake_opening_pct
+    c10 = -vmin - e
+    ref = 20.0
+    out = run._cross_pedal_row(t, ref, ref - 2.5, e, c10, 0)  # noqa: SLF001
+    assert out is not None and e + out > 0.0  # アクセルへ移った
+    assert run._cross_dir == 1 and run._cross_now == 1  # noqa: SLF001
+    # 偏差が戻る途中（1.0 km/h）はまだ移ったまま（enter 未満でも exit 0.5 より大きい）
+    out = run._cross_pedal_row(t + 0.05, ref, ref - 1.0, e, c10, 0)  # noqa: SLF001
+    assert out is not None and e + out > 0.0 and run._cross_dir == 1  # noqa: SLF001
+    assert run.cross_events_accel == 1 and run.cross_cycles_accel == 2
+    # 先読みの偏差が 0.5 以内に入ったら戻る（通常の C10 の上乗せのまま）
+    out = run._cross_pedal_row(t + 0.1, ref, ref - 0.3, e, c10, 0)  # noqa: SLF001
+    assert out == c10 and run._cross_dir == 0  # noqa: SLF001
+    # 停車保持の場面に入ったら、移っていても戻す
+    run._cross_pedal_row(t + 0.15, ref, ref - 2.5, e, c10, 0)  # noqa: SLF001
+    assert run._cross_dir == 1  # noqa: SLF001
+    assert run._cross_pedal_row(t + 0.2, ref, ref - 2.5, e, c10, 1) == c10  # noqa: SLF001
+    assert run._cross_dir == 0  # noqa: SLF001
+
+
+async def test_cross_pedal_entry_needs_opposite_pedal_prediction_beyond_enter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-01 6e: 入るには反対のペダルの先読みの偏差 p も同じ向きで enter を超えていること。"""
+    t, ref = 0.0, 40.0
+    # ブレーキへ移る（計画アクセル・速すぎ dev ＝ −2.5）: p_b が −2 より浅ければ入らない
+    for p_b, enters in ((-0.4, False), (-1.9, False), (-2.5, True)):
+        run = await _cross_run(tmp_path, monkeypatch)
+        t, e = _cross_rows(run, True)[3]
+        c10 = run.cfg.vehicle.min_accel_opening_pct - e
+        run._cross_p = lambda *_a, _pb=p_b: (-2.5, _pb)  # type: ignore[method-assign]  # noqa: SLF001
+        out = run._cross_pedal_row(t, ref, ref + 2.5, e, c10, 0)  # noqa: SLF001
+        assert (run._cross_dir == -1) is enters  # noqa: SLF001
+        assert (out != c10) is enters
+    # p が None なら今の偏差（追加条件なし）で入る
+    run = await _cross_run(tmp_path, monkeypatch)
+    t, e = _cross_rows(run, True)[3]
+    c10 = run.cfg.vehicle.min_accel_opening_pct - e
+    run._cross_p = lambda *_a: (None, None)  # type: ignore[method-assign]  # noqa: SLF001
+    run._cross_pedal_row(t, ref, ref + 2.5, e, c10, 0)  # noqa: SLF001
+    assert run._cross_dir == -1  # noqa: SLF001
+    # アクセルへ移る（計画ブレーキ・遅すぎ dev ＝ +2.5）: p_a が +2 未満なら入らない
+    for p_a, enters in ((0.3, False), (1.9, False), (2.6, True)):
+        run = await _cross_run(tmp_path, monkeypatch)
+        t, e = _cross_rows(run, False)[3]
+        c10 = -run.cfg.vehicle.min_brake_opening_pct - e
+        run._cross_p = lambda *_a, _pa=p_a: (_pa, 2.5)  # type: ignore[method-assign]  # noqa: SLF001
+        run._cross_pedal_row(t, 20.0, 20.0 - 2.5, e, c10, 0)  # noqa: SLF001
+        assert (run._cross_dir == 1) is enters  # noqa: SLF001
+
+
+async def test_cross_pedal_off_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = mdmod._ModeRun.__new__(mdmod._ModeRun)  # noqa: SLF001
+    assert run._cross_on is False and run._cross_dir == 0  # noqa: SLF001
+    assert cfgmod.ForwardMapSection().cross_pedal_enabled is False
+    assert cfgmod.ModeDriveSection().governor_release_frac == 0.0
+
+
+async def test_cross_pedal_exit_is_direction_aware_when_p_jumps_over_band(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 2026-12-01 6a: ブレーキへ移っている間に p が −1.05 → +1.11 と帯を跨いでも戻る
+    run = await _cross_run(tmp_path, monkeypatch)
+    t, e = _cross_rows(run, True)[3]
+    c10 = run.cfg.vehicle.min_accel_opening_pct - e
+    ref = 40.0
+    run._cross_pedal_row(t, ref, ref + 2.5, e, c10, 0)  # noqa: SLF001
+    assert run._cross_dir == -1  # noqa: SLF001
+    # ブレーキへ移った向き（d=−1）は p ≥ −exit で戻す。まだ速すぎ（p ＝ −1.05）なら移ったまま
+    run._cross_p = lambda *_a: (None, -1.05)  # type: ignore[method-assign]  # noqa: SLF001
+    run._cross_pedal_row(t + 0.05, ref, ref + 1.05, e, c10, 0)  # noqa: SLF001
+    assert run._cross_dir == -1  # noqa: SLF001
+    # p が +1.11 へ跳んだ（遅すぎ側へ抜けた）→ 戻る
+    run._cross_p = lambda *_a: (None, 1.11)  # type: ignore[method-assign]  # noqa: SLF001
+    out = run._cross_pedal_row(t + 0.1, ref, ref - 1.11, e, c10, 0)  # noqa: SLF001
+    assert out == c10 and run._cross_dir == 0  # noqa: SLF001
+
+
+async def test_cross_pedal_dob_not_updated_and_reset_on_enter_and_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = await _cross_run(tmp_path, monkeypatch)
+    ff = run.ff
+    run.dob = PedalDisturbanceObserver(
+        ff.table, tq_accel_s=1.0, tq_brake_s=1.0, lag_accel_s=0.1, lag_brake_s=0.1
+    )
+    t, e = _cross_rows(run, True)[3]
+    c10 = run.cfg.vehicle.min_accel_opening_pct - e
+    ref = 40.0
+    run.dob.d_brake = 26.7
+    run.dob.d_accel_low = 1.0
+    run._cross_pedal_row(t, ref, ref + 2.5, e, c10, 0)  # noqa: SLF001
+    assert run._cross_dir == -1  # noqa: SLF001
+    assert run.dob.d_brake == 0.0 and run.dob.d_accel_low == 0.0  # 移る時に reset
+    run.dob.d_brake = 5.0  # 移っている間に（万一）たまった値
+    run._cross_pedal_row(t + 0.05, ref, ref - 0.2, e, c10, 0)  # noqa: SLF001
+    assert run._cross_dir == 0  # noqa: SLF001
+    assert run.dob.d_brake == 0.0  # 戻る時に reset
+    # 移っていない周期は reset しない
+    run.dob.d_brake = 3.0
+    run._cross_pedal_row(t + 0.1, ref, ref + 0.1, e, c10, 0)  # noqa: SLF001
+    assert run.dob.d_brake == 3.0
