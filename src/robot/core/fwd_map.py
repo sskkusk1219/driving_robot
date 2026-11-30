@@ -1,4 +1,4 @@
-# 移植元: tests/research/fwd_map.py（scripts/port_research.py が 2026-11-19 に写した。tests の commit 4c80595+未コミットの変更あり）。手で直さない  # noqa: E501
+# 移植元: tests/research/fwd_map.py（scripts/port_research.py が 2026-12-01 に写した。tests の commit 61cdb00+未コミットの変更あり）。手で直さない  # noqa: E501
 """順モデル（車速 × 効く開度 u → 加速度）の表（候補 C7）と、逆に引く部分（段2g）。
 
 表: 車速の行（境界の列で区切る）× u の格子点（2% マスの中心。u=0 は惰行の 1 点）。
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 import pickle
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -41,7 +42,7 @@ from typing import Any
 import numpy as np
 from sklearn.isotonic import IsotonicRegression
 
-from src.robot.core.fwd_data import (
+from tests.research.fwd_data import (
     FINE_SPEED_STEP_KMH,
     STOP_SPEED_KMH,
     Breakaway,
@@ -262,7 +263,7 @@ class ForwardTable:
         top = float(vals[-1])
         if cap is not None and np.isfinite(cap):
             top = min(top, float(cap))
-        r = np.clip(np.broadcast_to(np.asarray(release, dtype=float), shape), 0.0, top)
+        r = _clip(np.broadcast_to(np.asarray(release, dtype=float), shape), 0.0, top)
         return [base, *layers], vals, r, kind
 
     def _accel_release_nodes(
@@ -288,7 +289,7 @@ class ForwardTable:
         cap = self.meta.get("accel_release_max_pct")
         if cap is not None and np.isfinite(cap):
             top = min(top, float(cap))
-        r = np.clip(np.broadcast_to(np.asarray(accel_release, dtype=float), shape), 0.0, top)
+        r = _clip(np.broadcast_to(np.asarray(accel_release, dtype=float), shape), 0.0, top)
         return [self.accel_grid, *self.accel_release_accel], vals, r
 
     def _accel_push_nodes(
@@ -309,7 +310,7 @@ class ForwardTable:
         cap = self.meta.get("accel_push_max_pct")
         if cap is not None and np.isfinite(cap):
             top = min(top, float(cap))
-        p = np.clip(np.broadcast_to(np.asarray(accel_push, dtype=float), shape), 0.0, top)
+        p = _clip(np.broadcast_to(np.asarray(accel_push, dtype=float), shape), 0.0, top)
         return [self.accel_grid, *self.accel_push_accel], vals, p
 
     def _blend(
@@ -322,15 +323,28 @@ class ForwardTable:
         speed_rep: np.ndarray | None = None,
     ) -> np.ndarray:
         """戻し量の節の間を直線補間して引いた加速度（accel の戻し量ありの計算）。"""
+        rep = self.speed_rep if speed_rep is None else speed_rep
+        vf, uf, rf = _as_scalar(v), _as_scalar(u), _as_scalar(r)
+        if vf is not None and uf is not None and rf is not None and len(vals) > 1:
+            kk, ww = _scalar_pos(vals, rf, len(vals))
+            tot = 0.0
+            for j, arr in enumerate(arrs):
+                h = ((1.0 - ww) if kk == j else 0.0) + (ww if kk + 1 == j else 0.0)
+                if h != 0.0:
+                    tot = tot + h * _grid_accel_scalar(rep, self.u_grid, arr, vf, uf)
+            return np.float64(tot) if v.ndim == 0 else np.full(v.shape, tot)
         k, w = _release_weights(vals, r)
         out = np.zeros(v.shape)
+        wts = None
         for j, arr in enumerate(arrs):
             h = np.where(k == j, 1.0 - w, 0.0) + np.where(k + 1 == j, w, 0.0)
             if h.any():
-                out = out + h * np.asarray(
-                    grid_accel(self.speed_rep if speed_rep is None else speed_rep,
-                               self.u_grid, arr, v, u)
-                )
+                if wts is None:  # 節ごとに同じ添字・重みなので 1 回だけ作る
+                    vb, ub = np.broadcast_arrays(
+                        np.asarray(v, dtype=float), np.asarray(u, dtype=float)
+                    )
+                    wts = _grid_weights(rep, self.u_grid, vb, ub)
+                out = out + h * np.asarray(_scalar_or_array(_grid_gather(arr, wts)))
         return out
 
     def _rep(self, launch: bool, stop: bool = False) -> np.ndarray:
@@ -395,7 +409,7 @@ class ForwardTable:
         r_top = float(max(rows))
         if float(top) <= r_top:
             return None
-        return np.clip((float(top) - v) / (float(top) - r_top), 0.0, 1.0)
+        return _clip((float(top) - v) / (float(top) - r_top), 0.0, 1.0)
 
     def accel(
         self,
@@ -615,15 +629,57 @@ def _monotone_rows(arr: np.ndarray, u_grid: np.ndarray) -> np.ndarray:
     return out
 
 
+def _clip(x: Any, lo: Any, hi: Any) -> Any:
+    """np.clip(x, lo, hi) と同じ値（min(max(x, lo), hi)。NaN は素通し）。
+    np.clip は 1 回あたりの固定費が大きいので、小さな配列を何十万回も引く所ではこちらを使う。"""
+    return np.minimum(np.maximum(x, lo), hi)
+
+
+def _is_plain_scalar(x: Any) -> bool:
+    """0 次元で NaN でない値（近道に入れる入力。配列・NaN は今までの経路を通す）。"""
+    if type(x) is float or type(x) is np.float64:
+        return x == x
+    if isinstance(x, np.ndarray) and x.ndim == 0:
+        return bool(x == x)
+    return False
+
+
+def _as_scalar(x: Any) -> float | None:
+    """1 点の値（スカラー・要素 1 個の配列）なら float、NaN・複数要素・その他は None。"""
+    t = type(x)
+    if t is float or t is np.float64:
+        f = x
+    elif t is np.ndarray and x.size == 1:
+        f = float(x.item())
+    else:
+        return None
+    return f if f == f else None
+
+
+def _scalar_pos(grid: np.ndarray, x: float, n: int) -> tuple[int, float]:
+    """grid（昇順・n 点・n >= 2）で x を挟む区間の番号 i と上の点の重み w（端は止める）。
+    np.clip(searchsorted(side="right") - 1, 0, n - 2) と np.clip((x - g[i]) / (g[i+1] - g[i]), 0, 1)
+    の 1 点版（同じ演算順）。"""
+    i = bisect_right(grid, x) - 1
+    i = 0 if i < 0 else (n - 2 if i > n - 2 else i)
+    g0 = float(grid[i])
+    d = float(grid[i + 1]) - g0
+    if d == 0.0:  # 重なった点（numpy と同じく inf / nan にする）
+        with np.errstate(all="ignore"):
+            return i, float(np.clip(np.float64(x - g0) / np.float64(d), 0.0, 1.0))
+    w = (x - g0) / d
+    return i, (0.0 if w < 0.0 else (1.0 if w > 1.0 else w))
+
+
 def _row_weights(speed_rep: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """車速 v を挟む 2 行の番号と、上の行の重み（端は止める）。"""
     r = len(speed_rep)
     if r == 1:
         z = np.zeros(v.shape, dtype=int)
         return z, z, np.zeros(v.shape)
-    i0 = np.clip(np.searchsorted(speed_rep, v, side="right") - 1, 0, r - 2)
+    i0 = _clip(np.searchsorted(speed_rep, v, side="right") - 1, 0, r - 2)
     span = speed_rep[i0 + 1] - speed_rep[i0]
-    w = np.clip((v - speed_rep[i0]) / span, 0.0, 1.0)
+    w = _clip((v - speed_rep[i0]) / span, 0.0, 1.0)
     return i0, i0 + 1, w
 
 
@@ -632,13 +688,37 @@ def _release_weights(vals: np.ndarray, r: np.ndarray) -> tuple[np.ndarray, np.nd
     n = len(vals)
     if n == 1:
         return np.zeros(r.shape, dtype=int), np.zeros(r.shape)
-    k = np.clip(np.searchsorted(vals, r, side="right") - 1, 0, n - 2)
-    w = np.clip((r - vals[k]) / (vals[k + 1] - vals[k]), 0.0, 1.0)
+    if _is_plain_scalar(r):
+        k0, w0 = _scalar_pos(vals, float(r), n)
+        return np.int64(k0), np.float64(w0)
+    k = _clip(np.searchsorted(vals, r, side="right") - 1, 0, n - 2)
+    w = _clip((r - vals[k]) / (vals[k + 1] - vals[k]), 0.0, 1.0)
     return k, w
 
 
 def _scalar_or_array(x: np.ndarray) -> Any:
     return float(x) if x.ndim == 0 else x
+
+
+def _grid_accel_scalar(
+    speed_rep: np.ndarray, u_grid: np.ndarray, accel: np.ndarray, v: float, u: float
+) -> float:
+    """grid_accel の 1 点版（スカラー入力の近道。配列版と同じ演算順で、結果は == で一致）。"""
+    r = len(speed_rep)
+    if r == 1:
+        i0, i1, w = 0, 0, 0.0
+    else:
+        i0, w = _scalar_pos(speed_rep, v, r)
+        i1 = i0 + 1
+    k = len(u_grid)
+    if k == 1:
+        j0, j1, wu = 0, 0, 0.0
+    else:
+        j0, wu = _scalar_pos(u_grid, u, k)
+        j1 = j0 + 1
+    a_lo = float(accel[i0, j0]) * (1.0 - wu) + float(accel[i0, j1]) * wu
+    a_hi = float(accel[i1, j0]) * (1.0 - wu) + float(accel[i1, j1]) * wu
+    return a_lo * (1.0 - w) + a_hi * w
 
 
 def grid_accel(
@@ -650,21 +730,43 @@ def grid_accel(
 ) -> Any:
     """加速度 [km/h/s]。車速方向は行の代表車速の間を、u 方向は格子点の間を直線補間（端は止める）。
     """
+    sv = _as_scalar(v_kmh)
+    if sv is not None:
+        su = _as_scalar(u_pct)
+        if su is not None:  # 1 点だけ（近道。配列版と同じ値・同じ形で返す）
+            val = _grid_accel_scalar(speed_rep, u_grid, accel, float(sv), float(su))
+            if np.ndim(v_kmh) == 0 and np.ndim(u_pct) == 0:
+                return val
+            return np.full(np.broadcast_shapes(np.shape(v_kmh), np.shape(u_pct)), val)
     v, u = np.broadcast_arrays(
         np.asarray(v_kmh, dtype=float), np.asarray(u_pct, dtype=float)
     )
+    return _scalar_or_array(_grid_gather(accel, _grid_weights(speed_rep, u_grid, v, u)))
+
+
+def _grid_weights(
+    speed_rep: np.ndarray, u_grid: np.ndarray, v: np.ndarray, u: np.ndarray
+) -> tuple[np.ndarray, ...]:
+    """grid_accel の添字と重み（表の中身に依らない部分。_blend が節ごとに繰り返さないよう分けた）。
+    """
     i0, i1, w = _row_weights(speed_rep, v)
     k = len(u_grid)
     if k == 1:
         j0 = np.zeros(u.shape, dtype=int)
         j1, wu = j0, np.zeros(u.shape)
     else:
-        j0 = np.clip(np.searchsorted(u_grid, u, side="right") - 1, 0, k - 2)
+        j0 = _clip(np.searchsorted(u_grid, u, side="right") - 1, 0, k - 2)
         j1 = j0 + 1
-        wu = np.clip((u - u_grid[j0]) / (u_grid[j1] - u_grid[j0]), 0.0, 1.0)
+        wu = _clip((u - u_grid[j0]) / (u_grid[j1] - u_grid[j0]), 0.0, 1.0)
+    return i0, i1, w, j0, j1, wu
+
+
+def _grid_gather(accel: np.ndarray, wts: tuple[np.ndarray, ...]) -> np.ndarray:
+    """_grid_weights の添字・重みで表 accel を引く（grid_accel の後半）。"""
+    i0, i1, w, j0, j1, wu = wts
     a_lo = accel[i0, j0] * (1.0 - wu) + accel[i0, j1] * wu
     a_hi = accel[i1, j0] * (1.0 - wu) + accel[i1, j1] * wu
-    return _scalar_or_array(a_lo * (1.0 - w) + a_hi * w)
+    return a_lo * (1.0 - w) + a_hi * w
 
 
 def _blend_columns(

@@ -12,10 +12,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import pickle
+import shutil
 import signal
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +32,168 @@ from src.robot.core.mode_drive import load_mode, prepare_mode_drive_from
 from src.robot.core.term import banner, say
 
 PLAN_VERSION = 1
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ROBOT_SRC_DIR = Path(__file__).resolve().parent
+PLAN_CACHE_KEEP = 20
+
+# ---- 計画キャッシュ（同じ入力の計画を作り直さない） ----
+# key = sha256(PLAN_VERSION・車ID・モード名・モードの中身・合成した設定・src/robot の .py の中身)。
+# 設定が読むファイル（学習済みモデルなど）は key に入らないので、作成中に開いたファイルを audit hook で拾い、
+# manifest（path・size・mtime_ns）に残す。使う時は全部が今と同じなら再利用する。
+
+_audit_lock = threading.Lock()
+_audit_recording = False
+_audit_opened: set[str] = set()
+_audit_installed = False
+
+
+def _audit_hook(event: str, args: tuple) -> None:
+    if event != "open" or not _audit_recording:
+        return
+    try:
+        target = args[0]
+        if isinstance(target, int):
+            return
+        _audit_opened.add(os.fsdecode(target))
+    except Exception:  # noqa: BLE001, S110 - フックの中では例外を出さない
+        pass
+
+
+def _start_recording() -> None:
+    global _audit_recording, _audit_installed  # noqa: PLW0603
+    with _audit_lock:
+        if not _audit_installed:
+            sys.addaudithook(_audit_hook)  # 外せないので入れっぱなしにし、フラグで on/off
+            _audit_installed = True
+        _audit_opened.clear()
+        _audit_recording = True
+
+
+def _stop_recording() -> set[str]:
+    global _audit_recording  # noqa: PLW0603
+    with _audit_lock:
+        _audit_recording = False
+        got = set(_audit_opened)
+        _audit_opened.clear()
+    return got
+
+
+def plan_cache_enabled() -> bool:
+    return os.environ.get("DRIVING_ROBOT_PLAN_CACHE", "1").strip() != "0"
+
+
+def plan_cache_dir(vehicles_dir: Path, vehicle: str) -> Path:
+    return Path(vehicles_dir) / vehicle / ".work" / "plan_cache"
+
+
+def _src_hash() -> str:
+    h = hashlib.sha256()
+    for p in sorted(ROBOT_SRC_DIR.rglob("*.py")):
+        if "__pycache__" in p.parts:
+            continue
+        h.update(str(p.relative_to(ROBOT_SRC_DIR)).encode())
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def compute_plan_key(*, vehicle: str, mode_name: str, mode: Any, merged: Any) -> str:
+    if isinstance(merged, str):
+        merged_text = merged
+    else:
+        merged_text = json.dumps(merged, sort_keys=True, ensure_ascii=False, default=repr)
+    h = hashlib.sha256()
+    for part in (str(PLAN_VERSION), vehicle, mode_name, repr(mode), merged_text, _src_hash()):
+        h.update(part.encode("utf-8", "surrogatepass"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _manifest_entries(opened: set[str], *, roots: list[Path], excluded: list[Path], cache_dir: Path) -> list[dict]:
+    ex = {p.resolve() for p in excluded}
+    entries: dict[str, dict] = {}
+    for raw in opened:
+        try:
+            p = Path(raw).resolve()
+            if not any(p.is_relative_to(r) for r in roots):
+                continue
+            if p in ex or p.is_relative_to(cache_dir.resolve()):
+                continue
+            if ".venv" in p.parts or "__pycache__" in p.parts or p.suffix == ".py":
+                continue
+            st = p.stat()
+            if not p.is_file():
+                continue
+            entries[str(p)] = {"path": str(p), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        except OSError:
+            continue
+    return [entries[k] for k in sorted(entries)]
+
+
+def _manifest_current(manifest: dict) -> bool:
+    for e in manifest.get("files", []):
+        try:
+            st = os.stat(e["path"])
+        except OSError:
+            return False
+        if st.st_size != e["size"] or st.st_mtime_ns != e["mtime_ns"]:
+            return False
+    return True
+
+
+def _try_cache_hit(cache_dir: Path, key: str, out: Path, *, vehicle: str, mode: str) -> str | None:
+    """キャッシュが使えれば ``out`` へコピーして作成時刻を返す。使えなければ None。"""
+    pkl = cache_dir / f"{key}.pkl"
+    js = cache_dir / f"{key}.json"
+    try:
+        if not (pkl.is_file() and js.is_file()):
+            return None
+        manifest = json.loads(js.read_text(encoding="utf-8"))
+        if manifest.get("key") != key or not _manifest_current(manifest):
+            return None
+        _setup, created = read_plan_file(pkl, vehicle=vehicle, mode=mode)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".tmp")
+        shutil.copyfile(pkl, tmp)
+        tmp.replace(out)
+        return created
+    except Exception:  # noqa: BLE001 - 壊れていれば作り直す
+        return None
+
+
+def _prune_cache(cache_dir: Path, keep: int = PLAN_CACHE_KEEP) -> None:
+    items = []
+    for js in cache_dir.glob("*.json"):
+        try:
+            items.append((js.stat().st_mtime_ns, js.stem))
+        except OSError:
+            continue
+    items.sort(reverse=True)
+    for _mt, stem in items[keep:]:
+        (cache_dir / f"{stem}.pkl").unlink(missing_ok=True)
+        (cache_dir / f"{stem}.json").unlink(missing_ok=True)
+
+
+def _store_cache(cache_dir: Path, key: str, out: Path, entries: list[dict], *, vehicle: str, mode: str) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    pkl = cache_dir / f"{key}.pkl"
+    tmp = pkl.with_name(pkl.name + ".tmp")
+    shutil.copyfile(out, tmp)
+    tmp.replace(pkl)
+    manifest = {
+        "key": key,
+        "vehicle": vehicle,
+        "mode": mode,
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "files": entries,
+    }
+    js = cache_dir / f"{key}.json"
+    jtmp = js.with_name(js.name + ".tmp")
+    jtmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    jtmp.replace(js)
+    _prune_cache(cache_dir)
 
 
 def write_plan_file(path: Path, *, vehicle: str, mode: str, setup: Any) -> None:
@@ -108,7 +274,7 @@ async def run_plan_only(args: Any, *, pick_mode_name_fn: Any, fetch_rows_fn: Any
     banner(f"計画の作成（車 {args.vehicle} / モード {args.mode}）")
     events.emit("state", phase="planning", mode=args.mode)
     try:
-        cfg, _merged = config_store.load_vehicle_config(
+        cfg, merged = config_store.load_vehicle_config(
             args.vehicle, vehicles_dir=args.vehicles_dir, common_path=args.common
         )
         from src.robot.core.mode_drive import resolve_database_url  # noqa: PLC0415
@@ -118,8 +284,33 @@ async def run_plan_only(args: Any, *, pick_mode_name_fn: Any, fetch_rows_fn: Any
         name = pick_mode_name_fn(args.mode, rows, composed)
         say(f"走行モード: {name!r}")
         mode = await load_mode(cfg, name)
-        setup = await asyncio.to_thread(prepare_mode_drive_from, cfg, mode)
+        cache_dir = plan_cache_dir(args.vehicles_dir, args.vehicle)
+        key: str | None = None
+        if plan_cache_enabled():
+            try:
+                key = compute_plan_key(vehicle=args.vehicle, mode_name=name, mode=mode, merged=merged)
+                created = _try_cache_hit(cache_dir, key, out, vehicle=args.vehicle, mode=name)
+            except Exception as exc:  # noqa: BLE001
+                say(f"計画キャッシュの確認に失敗しました（無視して作ります）: {type(exc).__name__}: {exc}")
+                key, created = None, None
+            if created is not None:
+                say(f"前回と同じ入力の計画を再利用しました（作成 {created}）")
+                events.emit("state", phase="planned", mode=name, path=str(out))
+                return _finish(0, "", t0)
+        if key is not None:
+            _start_recording()
+        try:
+            setup = await asyncio.to_thread(prepare_mode_drive_from, cfg, mode)
+        finally:
+            opened = _stop_recording() if key is not None else set()
         write_plan_file(out, vehicle=args.vehicle, mode=name, setup=setup)
+        if key is not None:
+            try:
+                roots = [REPO_ROOT.resolve(), Path(args.vehicles_dir).resolve()]
+                entries = _manifest_entries(opened, roots=roots, excluded=[out, tmp], cache_dir=cache_dir)
+                _store_cache(cache_dir, key, out, entries, vehicle=args.vehicle, mode=name)
+            except Exception as exc:  # noqa: BLE001
+                say(f"警告: 計画キャッシュを書けませんでした（計画は成功）: {type(exc).__name__}: {exc}")
     except ConfigError as exc:
         tmp.unlink(missing_ok=True)
         say(f"設定エラー: {exc}")

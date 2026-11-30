@@ -464,7 +464,10 @@ class JobStatus:
             "sequence": self.sequence.to_dict() if self.sequence is not None else None,
             "needs_ign_off": self.needs_ign_off,
             "paused": self.paused,
-            "button_events": [dict(e) for e in self.button_events],
+            # start_at / end_at（到着時の monotonic。モードの時間軸への置き直し用）は内部用なので出さない
+            "button_events": [
+                {k: v for k, v in e.items() if k not in ("start_at", "end_at")} for e in self.button_events
+            ],
             "dev_stats": self.dev_stats(),
         }
         if self.result is not None:
@@ -563,6 +566,16 @@ def _update_time_ref(status: JobStatus, sample: dict[str, Any], at: float) -> No
     """押下の時刻の物差しを更新する。mode_time_s を受けたジョブはそれだけ、無いジョブは t_s。"""
     m = sample.get("mode_time_s")
     if m is not None:
+        if not status.mode_time_seen:
+            # 初めて mode_time_s を受けた: それまでの押下（Ready・D など）は t_s の物差しで記録されているので、
+            # 到着時刻からの経過を使ってモードの時間軸（今の m）に置き直す
+            for e in status.button_events:
+                at0 = e.get("start_at")
+                if at0 is not None:
+                    e["start_s"] = float(m) - (at - at0)
+                at1 = e.get("end_at")
+                if e.get("end_s") is not None and at1 is not None:
+                    e["end_s"] = max(float(m) - (at - at1), e["start_s"])
         status.mode_time_seen = True
         status.time_ref = (float(m), at)
     elif not status.mode_time_seen and sample.get("t_s") is not None:
@@ -580,6 +593,8 @@ def _apply_button_event(status: JobStatus, event: dict[str, Any], now: float) ->
                 "seconds": float(event.get("seconds") or 0.0),
                 "start_s": now_s,
                 "end_s": None,
+                "start_at": now,
+                "end_at": None,
             }
         )
         del status.button_events[:-BUTTON_EVENTS_MAX]
@@ -587,6 +602,7 @@ def _apply_button_event(status: JobStatus, event: dict[str, Any], now: float) ->
         for item in reversed(status.button_events):
             if item["button"] == name and item["end_s"] is None:
                 item["end_s"] = max(now_s, item["start_s"])
+                item["end_at"] = now
                 if event.get("hold") and event.get("seconds") is not None:
                     item["seconds"] = float(event["seconds"])  # 押し続け: 実際に押した秒数
                 break
@@ -807,10 +823,14 @@ PREP_ERROR = "error"
 #: 計画プロセスへ SIGINT を送ってから SIGKILL するまでの猶予 [s]
 PLAN_KILL_TIMEOUT_S = 5.0
 
+#: 計画プロセスを同時に走らせる最大本数。1 本は 1 コアを使い切る CPU 計算（1〜2 分）。Raspberry Pi 5 は 4 コアなので、
+#: 1 コアを WebUI サーバー（と常駐ランナー）に残して 3 本まで。
+PLAN_PARALLEL_MAX = 3
+
 
 @dataclass
 class PrepareRun:
-    """走行の前の「準備」。モードの段ごとに 1 つ（同じモードは 1 つ）の計画プロセスを順に走らせる。"""
+    """走行の前の「準備」。モードの段ごとに 1 つ（同じモードは 1 つ）の計画プロセスを最大 PLAN_PARALLEL_MAX 本まで並列に走らせる。"""
 
     prepare_id: str
     kind: str  # mode / schedule / sequence
@@ -829,7 +849,7 @@ class PrepareRun:
     message: str | None = None
     plan_files: dict[str, str] = field(default_factory=dict)  # モード名 → 計画ファイル
     task: asyncio.Task[None] | None = None
-    proc: asyncio.subprocess.Process | None = None
+    procs: set[asyncio.subprocess.Process] = field(default_factory=set)  # 走っている計画プロセス
     cancelled: bool = False
     launching: bool = False  # ジョブを始めている最中（二重の「はい」を弾く）
 
@@ -902,6 +922,8 @@ class JobManager:
         # 常駐ランナーが生きていて、初期化（init_only）が成功し、その後 needs_init・ランナーの終了・非常停止が
         # 無い間 True（D-15c）。サーバー起動時は False
         self._initialized = False
+        # 最後に成功した初期化ジョブの項目（別のジョブの後でも初期化済みの ✓ を出し続けるため。WebSocket の init_steps に使う）
+        self._last_init_steps: list[dict[str, Any]] = []
         self._last_vehicle_id: str | None = None  # 最後にジョブを始めた車（待機中のエラーの記録用）
         self._shutting_down = False  # アプリ終了（shutdown）で止めたジョブは利用者の走行終了ではない（stopped にしない）
 
@@ -955,6 +977,7 @@ class JobManager:
         return {
             "state": self._state,
             "initialized": self._initialized,
+            "last_init_steps": [dict(x) for x in self._last_init_steps],
             "robot_state": self.robot_state(),
             "emergency_cause": self._emergency_cause if self._state == STATE_EMERGENCY else None,
             "emergency_cause_detail": (
@@ -1289,21 +1312,35 @@ class JobManager:
         return await self._start_prepare(prep, needs_init=True)
 
     async def _prepare_loop(self, prep: PrepareRun) -> None:
-        """違うモードごとに計画プロセスを 1 本ずつ順に走らせる。全部できたら ready（待っていれば始める）。"""
-        try:
-            for n, mode_name in enumerate(prep.mode_names, start=1):
+        """違うモードごとの計画プロセスを最大 PLAN_PARALLEL_MAX 本まで並列に走らせる。全部できたら ready（待っていれば始める）。
+        1 本でも失敗したら残りを止めて error にする。"""
+        sem = asyncio.Semaphore(PLAN_PARALLEL_MAX)
+
+        async def one(n: int, mode_name: str) -> tuple[str, Path, str | None]:
+            async with sem:
                 out = prep.plan_dir / f"{n}.pkl"
-                error = await self._run_plan_process(prep, mode_name, out)
-                if prep.cancelled:
-                    return
-                if error is not None:
-                    prep.state = PREP_ERROR
-                    prep.message = f"モード「{mode_name}」の計画を作れませんでした: {error}"
-                    self._record_prepare_error(prep, prep.message)
-                    self._remove_plan_dir(prep.plan_dir)
-                    return
-                prep.plan_files[mode_name] = str(out)
-                prep.done += 1
+                return mode_name, out, await self._run_plan_process(prep, mode_name, out)
+
+        tasks = [
+            asyncio.create_task(one(n, mode_name)) for n, mode_name in enumerate(prep.mode_names, start=1)
+        ]
+        try:
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    mode_name, out, error = await fut
+                    if prep.cancelled:
+                        return
+                    if error is not None:
+                        await self._cancel_tasks(tasks)  # 残りの計画プロセスを止めてから後始末する
+                        prep.state = PREP_ERROR
+                        prep.message = f"モード「{mode_name}」の計画を作れませんでした: {error}"
+                        self._record_prepare_error(prep, prep.message)
+                        self._remove_plan_dir(prep.plan_dir)
+                        return
+                    prep.plan_files[mode_name] = str(out)
+                    prep.done += 1
+            finally:
+                await self._cancel_tasks(tasks)
             waiting = prep.state == PREP_WAITING
             prep.state = PREP_READY
             if waiting:
@@ -1316,6 +1353,15 @@ class JobManager:
                 prep.state = PREP_ERROR
                 prep.message = f"準備の進行で予期しない例外: {type(exc).__name__}: {exc}"
                 self._record_prepare_error(prep, prep.message, traceback.format_exc())
+
+    @staticmethod
+    async def _cancel_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
+        """終わっていないタスクを取り消して終わりを待つ（計画プロセスは取り消しの中で kill される）。"""
+        pending = [t for t in tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _run_plan_process(self, prep: PrepareRun, mode_name: str, out: Path) -> str | None:
         """計画プロセスを 1 本走らせて待つ。成功なら None、失敗なら理由（日本語）。"""
@@ -1331,7 +1377,7 @@ class JobManager:
             )
         except OSError as exc:
             return f"計画プロセスを起動できません: {exc}"
-        prep.proc = proc
+        prep.procs.add(proc)
         tail: deque[str] = deque(maxlen=5)
         result_error: str | None = None
         assert proc.stdout is not None  # noqa: S101
@@ -1354,7 +1400,7 @@ class JobManager:
                     proc.kill()
             raise
         finally:
-            prep.proc = None
+            prep.procs.discard(proc)
         if code == 0 and out.exists():
             return None
         if result_error:
@@ -1420,10 +1466,11 @@ class JobManager:
             return False  # 無い／もうジョブを始めている最中（取り消せない）
         prep.cancelled = True
         self._prepare = None
-        proc = prep.proc
-        if proc is not None and proc.returncode is None:
+        procs = [p for p in prep.procs if p.returncode is None]
+        for proc in procs:
             with contextlib.suppress(ProcessLookupError):
                 proc.send_signal(signal.SIGINT)
+        for proc in procs:
             try:
                 await asyncio.wait_for(proc.wait(), PLAN_KILL_TIMEOUT_S)
             except TimeoutError:
@@ -1914,6 +1961,8 @@ class JobManager:
             self._initialized = False
         elif job.status.spec.kind == KIND_INIT_ONLY:
             self._initialized = code == 0
+            if code == 0:
+                self._last_init_steps = [dict(x) for x in job.status.init_steps]
         self._start_finish(job)
 
     def _on_runner_exit(self, runner: _Runner, code: int | None) -> None:

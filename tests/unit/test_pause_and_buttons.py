@@ -31,21 +31,22 @@ def _sample(t: float, ref: float | None, speed: float, section: str = "MODE_DRIV
 
 def test_button_events_use_latest_sample_time_and_pair_start_end() -> None:
     st = _status()
-    jm.apply_event(st, {"type": "button", "button": "start", "phase": "start", "seconds": 1.0})
-    jm.apply_event(st, _sample(3.4, 10.0, 10.0))
-    jm.apply_event(st, {"type": "button", "button": "start", "phase": "end", "seconds": 1.0})
-    jm.apply_event(st, {"type": "button", "button": "D", "phase": "start", "seconds": 1.2})
-    assert st.button_events[0] == {"button": "start", "seconds": 1.0, "start_s": 0.0, "end_s": 3.4}  # sample 前は 0
-    assert st.button_events[1]["button"] == "D" and st.button_events[1]["start_s"] == 3.4 and st.button_events[1]["end_s"] is None
+    jm.apply_event(st, {"type": "button", "button": "start", "phase": "start", "seconds": 1.0}, now=1.0)
+    jm.apply_event(st, _sample(3.4, 10.0, 10.0), now=1.0)  # 初めての mode_time_s: 押下は置き直される（押下と同時刻なので 3.4）
+    jm.apply_event(st, {"type": "button", "button": "start", "phase": "end", "seconds": 1.0}, now=1.0)
+    jm.apply_event(st, {"type": "button", "button": "D", "phase": "start", "seconds": 1.2}, now=1.0)
+    assert st.button_events[0]["start_s"] == pytest.approx(3.4) and st.button_events[0]["end_s"] == pytest.approx(3.4)
+    assert st.button_events[1]["button"] == "D" and st.button_events[1]["start_s"] == pytest.approx(3.4)
+    assert st.button_events[1]["end_s"] is None
     out = st.to_dict()
     assert out["button_events"][1]["end_s"] is None and out["paused"] is False
 
 
 def test_button_events_fall_back_to_t_s_and_are_capped() -> None:
     st = _status(jm.KIND_LEARNING)
-    jm.apply_event(st, {"type": "sample", "t_s": 7.0, "mode_time_s": None, "section": "PEDAL_SEARCH"})
+    jm.apply_event(st, {"type": "sample", "t_s": 7.0, "mode_time_s": None, "section": "PEDAL_SEARCH"}, now=1.0)
     for _ in range(jm.BUTTON_EVENTS_MAX + 5):
-        jm.apply_event(st, {"type": "button", "button": "P", "phase": "start", "seconds": 1.0})
+        jm.apply_event(st, {"type": "button", "button": "P", "phase": "start", "seconds": 1.0}, now=1.0)
     assert len(st.button_events) == jm.BUTTON_EVENTS_MAX
     assert st.button_events[-1]["start_s"] == 7.0
 
@@ -179,3 +180,35 @@ def test_sample_history_is_capped() -> None:
     for i in range(jm.SAMPLE_HISTORY_MAX + 50):
         jm.apply_event(st, _sample(float(i), 10.0, 10.0), now=float(i))
     assert len(st.sample_history) == jm.SAMPLE_HISTORY_MAX
+
+
+# ── モード前の押下をモードの時間軸へ置き直す ─────────────────────
+
+
+def test_button_events_before_mode_time_are_rebased_on_first_mode_time_s() -> None:
+    st = _status()
+    jm.apply_event(st, {"type": "sample", "t_s": 100.0, "section": "READY"}, now=10.0)  # mode_time_s なし（t_s の物差し）
+    jm.apply_event(st, {"type": "button", "button": "start", "phase": "start", "seconds": 1.0}, now=11.0)
+    jm.apply_event(st, {"type": "button", "button": "start", "phase": "end", "seconds": 1.0}, now=12.0)
+    jm.apply_event(st, {"type": "button", "button": "D", "phase": "start", "seconds": 1.2}, now=13.0)
+    assert st.button_events[0]["start_s"] == pytest.approx(101.0)  # まだ t_s の物差し
+    jm.apply_event(st, {"type": "sample", "t_s": 105.0, "mode_time_s": -2.0, "section": "MODE_DRIVE"}, now=14.0)
+    a, d = st.button_events
+    assert a["start_s"] == pytest.approx(-5.0) and a["end_s"] == pytest.approx(-4.0)
+    assert d["start_s"] == pytest.approx(-3.0) and d["end_s"] is None
+    # 2 回目以降の mode_time_s では置き直さない
+    jm.apply_event(st, {"type": "sample", "t_s": 106.0, "mode_time_s": -1.0, "section": "MODE_DRIVE"}, now=15.0)
+    assert a["start_s"] == pytest.approx(-5.0)
+    # 離したときはモードの物差しで end_s が入る
+    jm.apply_event(st, {"type": "button", "button": "D", "phase": "end", "seconds": 1.2}, now=15.5)
+    assert d["end_s"] == pytest.approx(-0.5)
+    out = st.to_dict()["button_events"]
+    assert all(set(e) == {"button", "seconds", "start_s", "end_s"} for e in out)  # start_at / end_at は出さない
+
+
+def test_button_events_without_mode_time_stay_on_t_s() -> None:
+    st = _status(jm.KIND_LEARNING)
+    jm.apply_event(st, {"type": "sample", "t_s": 7.0, "section": "PEDAL_SEARCH"}, now=1.0)
+    jm.apply_event(st, {"type": "button", "button": "P", "phase": "start", "seconds": 1.0}, now=2.0)
+    jm.apply_event(st, {"type": "sample", "t_s": 9.0, "section": "PEDAL_SEARCH"}, now=3.0)
+    assert st.button_events[0]["start_s"] == pytest.approx(8.0)

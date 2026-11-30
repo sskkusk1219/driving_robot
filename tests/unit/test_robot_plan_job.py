@@ -120,3 +120,100 @@ def test_parser_options_and_main_checks(tmp_path: Path) -> None:
         with pytest.raises(SystemExit) as exc:
             run.main(bad)
         assert exc.value.code == 2
+
+
+# ---- 計画キャッシュ ----
+
+
+@pytest.fixture
+def cache_env(tmp_path: Path, fake_planning, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("DRIVING_ROBOT_PLAN_CACHE", raising=False)
+    calls: list[str] = []
+
+    def prep(_cfg, mode):
+        calls.append(mode.name)
+        return {"plan_for": mode.name}
+
+    monkeypatch.setattr(plan_job, "prepare_mode_drive_from", prep)
+    return calls
+
+
+def _cache_files(tmp_path: Path, suffix: str) -> list[Path]:
+    return sorted((tmp_path / "car_a" / ".work" / "plan_cache").glob(f"*.{suffix}"))
+
+
+def test_cache_second_run_skips_prepare(tmp_path: Path, fake_planning, cache_env) -> None:
+    code, _ = _run_plan(_args(tmp_path), fake_planning)
+    assert code == 0 and cache_env == ["WLTP"]
+    assert len(_cache_files(tmp_path, "pkl")) == 1 and len(_cache_files(tmp_path, "json")) == 1
+    args2 = _args(tmp_path, plan_out=tmp_path / "q.pkl")
+    code, evs = _run_plan(args2, fake_planning)
+    assert code == 0 and cache_env == ["WLTP"]  # prepare は呼ばれない
+    setup, _ = plan_job.read_plan_file(args2.plan_out, vehicle="car_a", mode="WLTP")
+    assert setup == {"plan_for": "WLTP"}
+    phases = [e.get("phase") for e in evs if e["type"] == "state"]
+    assert phases == ["planning", "planned", "done"]
+
+
+def test_cache_misses_when_merged_differs(tmp_path: Path, fake_planning, cache_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _run_plan(_args(tmp_path), fake_planning)
+    cfg = SimpleNamespace(modes=SimpleNamespace(composed_modes=[]))
+    monkeypatch.setattr(plan_job.config_store, "load_vehicle_config", lambda *a, **k: (cfg, "merged2"))
+    _run_plan(_args(tmp_path), fake_planning)
+    assert cache_env == ["WLTP", "WLTP"] and len(_cache_files(tmp_path, "pkl")) == 2
+
+
+def test_cache_misses_when_mode_points_differ(tmp_path: Path, fake_planning, cache_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def lm(points):
+        return SimpleNamespace(name="WLTP", points=points)
+
+    async def load_a(_c, _n):
+        return await lm([(0, 0.0), (1, 5.0)])
+
+    async def load_b(_c, _n):
+        return await lm([(0, 0.0), (1, 6.0)])
+
+    monkeypatch.setattr(plan_job, "load_mode", load_a)
+    _run_plan(_args(tmp_path), fake_planning)
+    monkeypatch.setattr(plan_job, "load_mode", load_b)
+    _run_plan(_args(tmp_path), fake_planning)
+    assert cache_env == ["WLTP", "WLTP"]
+
+
+def test_cache_misses_when_manifest_file_changes(tmp_path: Path, fake_planning, cache_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    dep = tmp_path / "car_a" / "model.dat"
+    dep.parent.mkdir(parents=True, exist_ok=True)
+    dep.write_text("a")
+
+    def prep(_cfg, mode):
+        cache_env.append(mode.name)
+        dep.read_text()
+        return {"plan_for": mode.name}
+
+    monkeypatch.setattr(plan_job, "prepare_mode_drive_from", prep)
+    _run_plan(_args(tmp_path), fake_planning)
+    import json as _json
+
+    manifest = _json.loads(_cache_files(tmp_path, "json")[0].read_text())
+    assert str(dep.resolve()) in [e["path"] for e in manifest["files"]]
+    _run_plan(_args(tmp_path), fake_planning)
+    assert cache_env == ["WLTP"]  # 変えていなければ再利用
+    dep.write_text("bbb")  # size が変わる
+    _run_plan(_args(tmp_path), fake_planning)
+    assert cache_env == ["WLTP", "WLTP"]
+
+
+def test_cache_keeps_only_20(tmp_path: Path, fake_planning, cache_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    for i in range(23):
+        cfg = SimpleNamespace(modes=SimpleNamespace(composed_modes=[]))
+        monkeypatch.setattr(plan_job.config_store, "load_vehicle_config", lambda *a, _i=i, **k: (cfg, f"m{_i}"))
+        _run_plan(_args(tmp_path), fake_planning)
+    assert len(cache_env) == 23
+    assert len(_cache_files(tmp_path, "pkl")) == 20 and len(_cache_files(tmp_path, "json")) == 20
+
+
+def test_cache_disabled_by_env(tmp_path: Path, fake_planning, cache_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRIVING_ROBOT_PLAN_CACHE", "0")
+    _run_plan(_args(tmp_path), fake_planning)
+    _run_plan(_args(tmp_path), fake_planning)
+    assert cache_env == ["WLTP", "WLTP"] and not _cache_files(tmp_path, "pkl")
