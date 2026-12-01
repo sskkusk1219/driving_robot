@@ -313,8 +313,11 @@ def build_plan_command(
     vehicles_dir: Path,
     common_path: Path,
     python: str | None = None,
+    plan_workers: int = 1,
 ) -> list[str]:
-    """計画だけを作るプロセス（--plan-only。ハードに触れない）の起動コマンド。"""
+    """計画だけを作るプロセス（--plan-only。ハードに触れない）の起動コマンド。
+    plan_workers が 2 以上なら、計画を停車の真ん中で区切って並べて作る（--plan-workers。結果は同じ）。"""
+    workers = ["--plan-workers", str(plan_workers)] if plan_workers > 1 else []
     return [
         python or sys.executable,
         "-m",
@@ -322,6 +325,7 @@ def build_plan_command(
         "--vehicle",
         vehicle_id,
         "--plan-only",
+        *workers,
         "--mode",
         mode_name,
         "--plan-out",
@@ -827,6 +831,11 @@ PLAN_KILL_TIMEOUT_S = 5.0
 #: 1 コアを WebUI サーバー（と常駐ランナー）に残して 3 本まで。
 PLAN_PARALLEL_MAX = 3
 
+#: 準備の中の計画が 1 本のとき、その計画を停車の真ん中で区切って並べて作るプロセスの数（--plan-workers）。
+#: 計画プロセス 1 本が 1 コアなので、同時に複数本走らせるときは並べず（1）、合計を 3 プロセス程度にする
+#: （4 コアのうち 1 つは WebUI サーバー）。区切っても計画は 1 ビットも変わらない。
+PLAN_SPLIT_WORKERS = 3
+
 
 @dataclass
 class PrepareRun:
@@ -1250,11 +1259,12 @@ class JobManager:
         if path is not None:
             shutil.rmtree(path, ignore_errors=True)
 
-    def _plan_command(self, vehicle_id: str, mode_name: str, out: Path) -> list[str]:
+    def _plan_command(self, vehicle_id: str, mode_name: str, out: Path, plan_workers: int = 1) -> list[str]:
         if self._plan_command_factory is not None:
             return list(self._plan_command_factory(vehicle_id, mode_name, out))
         return build_plan_command(
-            vehicle_id, mode_name, out, vehicles_dir=self.vehicles_dir, common_path=self.common_path
+            vehicle_id, mode_name, out, vehicles_dir=self.vehicles_dir, common_path=self.common_path,
+            plan_workers=plan_workers,
         )
 
     async def _start_prepare(self, prep: PrepareRun, *, needs_init: bool) -> PrepareRun:
@@ -1365,9 +1375,11 @@ class JobManager:
 
     async def _run_plan_process(self, prep: PrepareRun, mode_name: str, out: Path) -> str | None:
         """計画プロセスを 1 本走らせて待つ。成功なら None、失敗なら理由（日本語）。"""
+        # 準備の中の計画が 1 本なら区切って並べる。複数本が同時に走る間は 1 本ずつ（合計 3 プロセス程度）
+        extra = {"plan_workers": PLAN_SPLIT_WORKERS} if len(prep.mode_names) <= 1 else {}
         try:
             proc = await asyncio.create_subprocess_exec(
-                *self._plan_command(prep.vehicle_id, mode_name, out),
+                *self._plan_command(prep.vehicle_id, mode_name, out, **extra),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,

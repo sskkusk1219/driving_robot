@@ -38,6 +38,7 @@ import bisect
 import contextlib
 import json
 import math
+import os
 import signal
 import sys
 import threading
@@ -191,15 +192,21 @@ async def load_mode(cfg: ResearchConfig, name: str) -> DrivingMode:
     return compose_mode(source, composed["windows_s"], name)
 
 
+def resolve_database_url(cfg: ResearchConfig) -> str:
+    """走行モード・スケジュールを読む DB の URL。環境変数 DATABASE_URL を設定より優先する。"""
+    return os.environ.get("DATABASE_URL") or cfg.hardware.database_url
+
+
 async def _load_mode_from_db(cfg: ResearchConfig, name: str) -> DrivingMode:
     """走行モード管理（PostgreSQL の driving_modes）からモードを名前で読む。"""
     import asyncpg  # noqa: PLC0415 - DB を使わないテスト・手順で import を要求しない
 
+    database_url = resolve_database_url(cfg)
     try:
-        conn = await asyncpg.connect(cfg.hardware.database_url)
+        conn = await asyncpg.connect(database_url)
     except Exception as exc:
         raise ConfigError(
-            f"走行モードの DB に接続できません（{cfg.hardware.database_url}、"
+            f"走行モードの DB に接続できません（{database_url}、"
             f"{type(exc).__name__}: {exc}）"
         ) from exc
     try:
@@ -1300,7 +1307,7 @@ def _prepare_forward_map_plan(
 
 
 async def prepare_mode_drive(cfg: ResearchConfig, mode_name: str) -> ModeDriveSetup:
-    say(f"走行モードを読み込みます: {mode_name!r}（{cfg.hardware.database_url}）")
+    say(f"走行モードを読み込みます: {mode_name!r}（{resolve_database_url(cfg)}）")
     mode = await load_mode(cfg, mode_name)
     return prepare_mode_drive_from(cfg, mode)
 
@@ -1392,6 +1399,28 @@ class ReferenceSpeed:
             return speeds[i + 1]
         return speeds[i] + (t_s - times[i]) / dt * (speeds[i + 1] - speeds[i])
 
+    def at_many(self, t_s: np.ndarray) -> np.ndarray:
+        """時刻の配列 t_s の基準車速（各要素は `at` と == で同じ。端・dt<=0 の扱いも同じ）。
+        2026-12-01 段3: 計画の作成で 1 点ずつ引いていたのをまとめる。"""
+        t = np.asarray(t_s, dtype=float)
+        if not self._times:
+            return np.zeros(t.shape)
+        ts = np.asarray(self._times, dtype=float)
+        sp = np.asarray(self._speeds, dtype=float)
+        out = np.empty(t.shape)
+        lo = t <= ts[0]
+        hi = ~lo & (t >= ts[-1])
+        mid = ~(lo | hi)
+        out[lo] = sp[0]
+        out[hi] = sp[-1]
+        tm = t[mid]
+        i = np.searchsorted(ts, tm, side="right") - 1
+        dt = ts[i + 1] - ts[i]
+        ok = dt > 0.0
+        interp = sp[i] + (tm - ts[i]) / np.where(ok, dt, 1.0) * (sp[i + 1] - sp[i])
+        out[mid] = np.where(ok, interp, sp[i + 1])
+        return out
+
 
 def ref_smooth_text(
     sigma_s: float, max_kmh: float = 0.0, brake_from_kmhs: float = 0.0, brake_to_kmhs: float = 0.0,
@@ -1461,6 +1490,10 @@ class SmoothedReference:
 
     def at(self, t_s: float) -> float:
         return float(np.interp(t_s, self._grid, self._vals))
+
+    def at_many(self, t_s: np.ndarray) -> np.ndarray:
+        """時刻の配列の目標の基準（各要素は `at` と == で同じ）。"""
+        return np.interp(np.asarray(t_s, dtype=float), self._grid, self._vals)
 
 
 def make_target_reference(

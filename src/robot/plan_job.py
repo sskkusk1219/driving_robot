@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from src.robot import config_store, events
+from src.robot.core import fwd_plan
 from src.robot.core import main as core_main
 from src.robot.core.config import ConfigError
 from src.robot.core.mode_drive import load_mode, prepare_mode_drive_from
@@ -299,10 +300,21 @@ async def run_plan_only(args: Any, *, pick_mode_name_fn: Any, fetch_rows_fn: Any
                 return _finish(0, "", t0)
         if key is not None:
             _start_recording()
+        workers = max(int(getattr(args, "plan_workers", 1) or 1), 1)
+        # core のモジュール変数へ代入するだけ（core は直さない）。1 ＝ 今までどおり 1 本で作る
+        fwd_plan.PLAN_WORKERS = workers
         try:
             setup = await asyncio.to_thread(prepare_mode_drive_from, cfg, mode)
         finally:
             opened = _stop_recording() if key is not None else set()
+            fwd_plan.PLAN_WORKERS = 1
+        if workers > 1 and fwd_plan.LAST_SPLIT:
+            info = fwd_plan.LAST_SPLIT
+            say(
+                f"計画を {info.get('segments', 1)} 区間に区切って作りました（並列 {workers}）"
+                if info.get("segments", 1) > 1
+                else f"計画は 1 本で作りました（{info.get('reason', '')}）"
+            )
         write_plan_file(out, vehicle=args.vehicle, mode=name, setup=setup)
         if key is not None:
             try:

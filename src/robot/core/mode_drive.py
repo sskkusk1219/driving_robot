@@ -1,4 +1,4 @@
-# 移植元: tests/research/mode_drive.py（scripts/port_research.py が 2026-11-24 に写した。tests の commit 6e2de06+未コミットの変更あり）。手で直さない  # noqa: E501
+# 移植元: tests/research/mode_drive.py（scripts/port_research.py が 2026-12-01 に写した。tests の commit 6ef20b9+未コミットの変更あり）。手で直さない  # noqa: E501
 """手順 3: 走行モード管理の WLTP を FF だけで走り、車速追従を記録する（手順 5/7/9 で PID を足す）。
 
     基準車速 → FF（手順 2 のモデル）──┐
@@ -1400,6 +1400,28 @@ class ReferenceSpeed:
             return speeds[i + 1]
         return speeds[i] + (t_s - times[i]) / dt * (speeds[i + 1] - speeds[i])
 
+    def at_many(self, t_s: np.ndarray) -> np.ndarray:
+        """時刻の配列 t_s の基準車速（各要素は `at` と == で同じ。端・dt<=0 の扱いも同じ）。
+        2026-12-01 段3: 計画の作成で 1 点ずつ引いていたのをまとめる。"""
+        t = np.asarray(t_s, dtype=float)
+        if not self._times:
+            return np.zeros(t.shape)
+        ts = np.asarray(self._times, dtype=float)
+        sp = np.asarray(self._speeds, dtype=float)
+        out = np.empty(t.shape)
+        lo = t <= ts[0]
+        hi = ~lo & (t >= ts[-1])
+        mid = ~(lo | hi)
+        out[lo] = sp[0]
+        out[hi] = sp[-1]
+        tm = t[mid]
+        i = np.searchsorted(ts, tm, side="right") - 1
+        dt = ts[i + 1] - ts[i]
+        ok = dt > 0.0
+        interp = sp[i] + (tm - ts[i]) / np.where(ok, dt, 1.0) * (sp[i + 1] - sp[i])
+        out[mid] = np.where(ok, interp, sp[i + 1])
+        return out
+
 
 def ref_smooth_text(
     sigma_s: float, max_kmh: float = 0.0, brake_from_kmhs: float = 0.0, brake_to_kmhs: float = 0.0,
@@ -1469,6 +1491,10 @@ class SmoothedReference:
 
     def at(self, t_s: float) -> float:
         return float(np.interp(t_s, self._grid, self._vals))
+
+    def at_many(self, t_s: np.ndarray) -> np.ndarray:
+        """時刻の配列の目標の基準（各要素は `at` と == で同じ）。"""
+        return np.interp(np.asarray(t_s, dtype=float), self._grid, self._vals)
 
 
 def make_target_reference(
