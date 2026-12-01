@@ -217,3 +217,46 @@ def test_cache_disabled_by_env(tmp_path: Path, fake_planning, cache_env, monkeyp
     _run_plan(_args(tmp_path), fake_planning)
     _run_plan(_args(tmp_path), fake_planning)
     assert cache_env == ["WLTP", "WLTP"] and not _cache_files(tmp_path, "pkl")
+
+
+# ---- 計画の区切り（--plan-workers。2026-12-01 段4） ----
+
+
+def test_parser_plan_workers_option(tmp_path: Path) -> None:
+    base = ["--vehicle", "v", "--plan-only", "--mode", "M", "--plan-out", "/x"]
+    assert run.build_parser().parse_args(base).plan_workers == 1  # 既定は 1 本
+    assert run.build_parser().parse_args([*base, "--plan-workers", "3"]).plan_workers == 3
+    for bad in (
+        [*base, "--plan-workers", "0"],  # 1 以上
+        ["--vehicle", "v", "--steps", "24", "--plan-workers", "3"],  # --plan-only のときだけ
+    ):
+        with pytest.raises(SystemExit) as exc:
+            run.main(bad)
+        assert exc.value.code == 2
+
+
+def test_plan_only_sets_core_plan_workers_during_prepare_and_resets(tmp_path: Path, fake_planning, monkeypatch: pytest.MonkeyPatch) -> None:
+    fwd = plan_job.fwd_plan
+    seen: list[int] = []
+
+    def prepare(_cfg, mode):  # noqa: ANN001, ANN202
+        seen.append(fwd.PLAN_WORKERS)
+        return {"plan_for": mode.name}
+
+    monkeypatch.setattr(plan_job, "prepare_mode_drive_from", prepare)
+    monkeypatch.setenv("DRIVING_ROBOT_PLAN_CACHE", "0")  # 毎回作る（再利用で prepare を飛ばさない）
+    for given, want in ((None, 1), (1, 1), (3, 3)):
+        extra = {} if given is None else {"plan_workers": given}
+        code, _ = _run_plan(_args(tmp_path, **extra), fake_planning)
+        assert code == 0 and seen[-1] == want
+        assert fwd.PLAN_WORKERS == 1  # 終わったら戻す（同じプロセスで他の計画を作るときのため）
+
+
+def test_plan_key_does_not_depend_on_plan_workers(tmp_path: Path) -> None:
+    """区切っても結果は同じなので、再利用のキーは --plan-workers に依らない。"""
+    import inspect  # noqa: PLC0415
+
+    assert "plan_workers" not in inspect.signature(plan_job.compute_plan_key).parameters
+    a = plan_job.compute_plan_key(vehicle="v", mode_name="M", mode="m", merged="x")
+    b = plan_job.compute_plan_key(vehicle="v", mode_name="M", mode="m", merged="x")
+    assert a == b

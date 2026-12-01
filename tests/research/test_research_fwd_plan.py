@@ -3991,6 +3991,7 @@ def test_launch_shift_center_lag_scores_only_middle_lag(monkeypatch) -> None:
         return orig(table, ref, pa, pb, trv, *a, **k)
 
     monkeypatch.setattr(fp, "_launch_dev_peak", spy)
+    monkeypatch.setattr(fp, "_ROWWISE_SCORING", True)  # 候補ごとの採点の経路で遅れの数を数える
     ref = _stop_then_go(8.0)
     kw = dict(_K13, predict_low_speed_sides=True, launch_shift_choose=True)
     off = plan_for(ref, 16.0, _table13(), **kw)
@@ -4146,3 +4147,508 @@ def test_deviation_offset_extrapolate_goes_deeper_beyond_table_edge_and_clips() 
         )
     # None は今と同じ（引数を渡さないのと同じ出力）
     assert _dev_ex(t, effort=-15.0, need=-2.5, dev=-30.0, extrapolate_max_pct=None) == base2
+
+
+def _noisy_accel_table(with_rel: bool, with_push: bool, seed: int) -> ForwardTable:
+    """ランダムに揺らした表（戻し・踏み増しの層つき。行・格子・層とも不規則）。"""
+    from tests.research.fwd_map import (  # noqa: PLC0415
+        RELEASE_GRID_PCT,
+        attach_accel_push,
+        attach_accel_release,
+    )
+
+    rng = np.random.default_rng(seed)
+    t = linear_table()
+    t.accel_grid = t.accel_grid + rng.normal(0.0, 0.05, t.accel_grid.shape)
+    g = t.u_grid
+    if with_rel:
+        layers = np.stack(
+            [
+                t.accel_grid - np.where(g > 0, 0.04 * r * g, 0.0)[None, :]
+                + rng.normal(0.0, 0.03, t.accel_grid.shape)
+                for r in RELEASE_GRID_PCT
+            ]
+        )
+        t = attach_accel_release(
+            t, layers, release_pct=np.full(1000, 1.0), dt_row_s=np.full(1000, 0.05)
+        )
+        t.meta["accel_release_max_pct"] = 6.0
+        t.meta["accel_release_peak_max_pct"] = 20.0
+    if with_push:
+        layers = np.stack(
+            [
+                t.accel_grid + np.where(g > 0, 0.05 * p * g, 0.0)[None, :]
+                + rng.normal(0.0, 0.03, t.accel_grid.shape)
+                for p in RELEASE_GRID_PCT
+            ]
+        )
+        t = attach_accel_push(
+            t, layers, push_pct=np.full(1000, 1.0), dt_row_s=np.full(1000, 0.05)
+        )
+        t.meta["accel_push_max_pct"] = 7.0
+    return t
+
+
+@pytest.mark.parametrize("with_rel,with_push", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("in_range_only", [False, True])
+def test_accel_release_fast_matches_rowwise_table_accel(
+    with_rel: bool, with_push: bool, in_range_only: bool
+) -> None:
+    """表の準備をまとめた解き直し（fast）が、行ごとに table.accel を引く今の経路（rowwise）と
+    effort が == で同じになる（戻しのみ・踏み増しのみ・両方・in_range_only）。"""
+    from tests.research.fwd_plan import (  # noqa: PLC0415
+        _resolve_accel_releases_fast,
+        _resolve_accel_releases_rowwise,
+    )
+
+    n_changed = 0
+    for seed in range(6):
+        rng = np.random.default_rng(100 + seed)
+        table = _noisy_accel_table(with_rel, with_push, seed)
+        n = 400
+        v = np.clip(60.0 + np.cumsum(rng.normal(0.0, 1.5, n)), 0.0, 160.0)
+        eff0 = np.clip(AD + 10.0 + np.cumsum(rng.normal(0.0, 2.0, n)), 0.0, 40.0)
+        eff0[rng.random(n) < 0.1] = 0.0  # 惰行（u = 0）の行
+        u_a0 = np.maximum(eff0 - AD, 0.0)
+        need = rng.normal(0.5, 1.5, n)
+        redo = rng.random(n) < 0.8
+        kw = dict(
+            brake_deadband_pct=BD, accel_deadband_pct=AD, period_s=0.1, window_s=1.0,
+            in_range_only=in_range_only,
+        )
+        a = eff0.copy()
+        b = eff0.copy()
+        _resolve_accel_releases_rowwise(a, redo, u_a0, v, need, table, **kw)
+        assert _resolve_accel_releases_fast(b, redo, u_a0, v, need, table, **kw) is True
+        assert np.array_equal(a, b)
+        n_changed += int((a != eff0).sum())
+    assert n_changed > 50  # 解き直しが実際に効いている
+
+
+def test_accel_release_fast_falls_back_on_nonfinite() -> None:
+    from tests.research.fwd_plan import _resolve_accel_releases_fast  # noqa: PLC0415
+
+    table = _noisy_accel_table(True, True, 0)
+    eff = np.full(5, 12.0)
+    v = np.array([10.0, np.nan, 10.0, 10.0, 10.0])
+    ok = _resolve_accel_releases_fast(
+        eff, np.ones(5, bool), np.full(5, 6.0), v, np.zeros(5), table, BD, AD, 0.1
+    )
+    assert ok is False
+    assert np.array_equal(eff, np.full(5, 12.0))
+
+
+# ───────── 2026-12-01 段3: 総当たりの採点を候補 × 行でまとめる（結果は == で同じ） ─────────
+
+
+def _noisy_pedal_table(seed: int) -> ForwardTable:
+    """発進側・停止側つきの表を揺らしたもの（_pedal_table は低速の層を持つ）。"""
+    rng = np.random.default_rng(seed)
+    t = _pedal_table(breakaway=-1.0)
+    t.accel_grid = t.accel_grid + rng.normal(0.0, 0.05, t.accel_grid.shape)
+    t.launch_accel = t.launch_accel + rng.normal(0.0, 0.05, t.accel_grid.shape)
+    t.stop_accel = t.stop_accel + rng.normal(0.0, 0.05, t.accel_grid.shape)
+    return t
+
+
+def test_predicted_accel_rows_equals_per_candidate_predicted_accel() -> None:
+    from tests.research.fwd_plan import (  # noqa: PLC0415
+        PedalTrack,
+        _creep_of,
+        predicted_accel,
+        predicted_accel_rows,
+    )
+
+    for seed in range(5):
+        rng = np.random.default_rng(seed)
+        tb = _noisy_pedal_table(seed)
+        n, c = 120, 9
+        v = np.clip(np.cumsum(rng.normal(0.0, 1.2, n)) + 8.0, 0.0, 120.0)
+        pa = AD + np.maximum(rng.normal(0.0, 6.0, (c, n)), 0.0) * (rng.random((c, n)) < 0.5)
+        pb = BD + np.maximum(rng.normal(0.0, 6.0, (c, n)), 0.0) * (rng.random((c, n)) < 0.5)
+        flags = [rng.random(n) < 0.3 for _ in range(4)]
+        creep = _creep_of(True, [0.5, 1.5, 3.5, 5.0], [2.2, 1.7, 0.9, 0.0])
+        for lag_a, lag_b in ((0.1, 0.15), (0.0, 0.2)):
+            tr = PedalTrack(accel_effect_lag_s=lag_a, brake_effect_lag_s=lag_b)
+            kw = dict(
+                track=tr, accel_min_pct=AD, brake_min_pct=BD, period_s=DT,
+                launch_a=flags[0], stop_a=flags[1], launch_b=flags[2], stop_b=flags[3],
+                creep=creep,
+            )
+            rows = predicted_accel_rows(tb, v, pa, pb, **kw)
+            assert rows.shape == (c, n)
+            for r in range(c):
+                assert np.array_equal(rows[r], predicted_accel(tb, v, pa[r], pb[r], **kw))
+            # 片方の位置が全候補で同じ 1 次元でもよい
+            rows1 = predicted_accel_rows(tb, v, pa[0], pb, **kw)
+            for r in range(c):
+                assert np.array_equal(rows1[r], predicted_accel(tb, v, pa[0], pb[r], **kw))
+            nokw = dict(track=tr, accel_min_pct=AD, brake_min_pct=BD, period_s=DT)
+            rows2 = predicted_accel_rows(tb, v, pa, pb, **nokw)
+            for r in range(c):
+                assert np.array_equal(rows2[r], predicted_accel(tb, v, pa[r], pb[r], **nokw))
+
+
+def test_launch_dev_peaks_many_equals_launch_dev_peak_per_candidate() -> None:
+    from dataclasses import replace  # noqa: PLC0415
+
+    from tests.research.fwd_plan import (  # noqa: PLC0415
+        SIDE_LAUNCH,
+        SIDE_MAIN,
+        SIDE_STOP,
+        SIDE_STOP_RELEASE,
+        PedalTrack,
+        _creep_of,
+        _launch_dev_peak,
+        _launch_dev_peaks_many,
+    )
+
+    sides = np.array([SIDE_MAIN, SIDE_LAUNCH, SIDE_STOP, SIDE_STOP_RELEASE])
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        tb = _noisy_pedal_table(seed)
+        n, d_n = 160, 6
+        ref = np.clip(np.cumsum(rng.normal(0.05, 0.4, n)), 0.0, 60.0)
+        pa = [
+            AD + np.maximum(rng.normal(1.0, 5.0, n), 0.0) * (rng.random(n) < 0.6)
+            for _ in range(d_n)
+        ]
+        pb = [
+            BD + np.maximum(rng.normal(0.0, 5.0, n), 0.0) * (rng.random(n) < 0.3)
+            for _ in range(d_n)
+        ]
+        trs = [
+            replace(PedalTrack(), accel_effect_lag_s=max(0.1 + dr * DT, 0.0),
+                    brake_effect_lag_s=max(0.15 + dr * DT, 0.0))
+            for dr in (-1, 0, 1)
+        ]
+        creep = _creep_of(True, [0.5, 1.5, 3.5, 5.0], [2.2, 1.7, 0.9, 0.0])
+        for use_side, cr, v0 in ((True, creep, 0.0), (False, None, 3.0), (True, None, 0.0)):
+            sa = [rng.choice(sides, n) if use_side else None for _ in range(d_n)]
+            sb = [rng.choice(sides, n) if use_side else None for _ in range(d_n)]
+            args = (AD, BD, DT)
+            many = _launch_dev_peaks_many(
+                tb, ref, pa, pb, trs, *args, sa, sb, 7.5, 5, 40, 150, cr, v0
+            )
+            for ci in range(d_n):
+                one = max(
+                    _launch_dev_peak(
+                        tb, ref, pa[ci], pb[ci], trv, *args, sa[ci], sb[ci], 7.5, 5, 40, 150, cr, v0
+                    )
+                    for trv in trs
+                )
+                assert many[ci] == one
+
+
+def _with_rowwise(monkeypatch, on: bool) -> None:
+    import tests.research.fwd_plan as fp  # noqa: PLC0415
+
+    monkeypatch.setattr(fp, "_ROWWISE_SCORING", on)
+
+
+def test_rule_peak_robust_batched_equals_rowwise(monkeypatch) -> None:
+    n, eff, ref_acc = _robust_case()
+    out = []
+    for rowwise in (True, False):
+        _with_rowwise(monkeypatch, rowwise)
+        idx = np.arange(n)
+        for shape in (ref_acc, np.where(idx <= 270, -1.0, -1.0 - 0.1 * (idx - 270))):
+            e, f, st = _rule_gap(eff, _robust_ctx(n, shape, True))
+            out.append((e, f, st.rule_peak_spans, st.rule_switches))
+    a, b = out[:2], out[2:]
+    for x, y in zip(a, b, strict=True):
+        assert np.array_equal(x[0], y[0]) and np.array_equal(x[1], y[1])
+        assert x[2] == y[2] and x[3] == y[3]
+        assert len(x[2]) == 1
+
+
+def test_valley_boost_gain_robust_batched_equals_rowwise(monkeypatch) -> None:
+    from tests.research.fwd_plan import _valley_boost_gain_robust  # noqa: PLC0415
+
+    n, _eff, need, after, ctx, base, _ref = _valley_boost_setup()
+    k, s, nxt, m = 56, 58, 62, 4
+    res = {}
+    for rowwise in (True, False):
+        _with_rowwise(monkeypatch, rowwise)
+        res[rowwise] = [
+            _valley_boost_gain_robust(base, after, ctx, k, s, nxt, m, add0, DT)
+            for add0 in (-2.0, -0.3, -0.02, 0.0, 0.5, 1.7)
+        ]
+    assert res[True] == res[False]
+
+
+def test_apply_launch_shift_batched_equals_rowwise(monkeypatch) -> None:
+    from tests.research.fwd_plan import PedalTrack, apply_launch_shift  # noqa: PLC0415
+
+    def ref(x: float) -> float:
+        return 0.0 if x <= 8.0 else min(2.0 * (x - 8.0), 20.0)
+
+    for lead in (0, 4, 8, 12):
+        outs = []
+        for rowwise in (True, False):
+            _with_rowwise(monkeypatch, rowwise)
+            plan, tb, _a0 = _early_accel_plan(lead)
+            outs.append(
+                apply_launch_shift(
+                    plan, ref, tb, stop_ref_at=None, accel_min_pct=AD, brake_min_pct=BD,
+                    track=PedalTrack(),
+                )
+            )
+        x, y = outs
+        assert np.array_equal(x.effort_pct, y.effort_pct) and np.array_equal(x.flag, y.flag)
+        assert x.launch_shift.deltas == y.launch_shift.deltas
+        assert x.launch_shift.scores == y.launch_shift.scores
+        assert x.launch_shift.n_rejected == y.launch_shift.n_rejected
+
+
+def test_follow_core_matches_min_based_reference_loop() -> None:
+    """段3: `_follow_core` の min(vmax, sqrt(...)) を比べる書き方にしても、元の式と == で同じ。"""
+    import math  # noqa: PLC0415
+
+    from tests.research.fwd_plan import PEDAL_TRACK_SUBSTEPS, _follow_core  # noqa: PLC0415
+
+    def ref_core(c, pos, vlog, k0, x, v, period_s, vmax, amax):
+        h = period_s / PEDAL_TRACK_SUBSTEPS
+        dvmax = amax * h
+        v_stop = 2.0 * amax * h
+        cl = c.tolist()
+        for k in range(k0, len(c)):
+            tgt = cl[k - 1]
+            if v != 0.0 or x != tgt:
+                for _ in range(PEDAL_TRACK_SUBSTEPS):
+                    e = tgt - x
+                    vd = min(vmax, math.sqrt(2.0 * amax * abs(e)))
+                    if e < 0.0:
+                        vd = -vd
+                    dv = vd - v
+                    v += -dvmax if dv < -dvmax else (dvmax if dv > dvmax else dv)
+                    x += v * h
+                    if abs(tgt - x) < 0.05 and abs(v) < v_stop:
+                        x = tgt
+                        v = 0.0
+            pos[k] = x
+            vlog[k] = v
+
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        n = 300
+        c = np.maximum(np.cumsum(rng.normal(0.0, 3.0, n)) * (rng.random(n) < 0.7), 4.0)
+        c[100:140] = 4.0  # 静止して着いている区間
+        for vmax, amax in ((250.0, 2000.0), (20.0, 300.0), (1.0, 5.0)):
+            p1, v1, p2, v2 = np.empty(n), np.zeros(n), np.empty(n), np.zeros(n)
+            p1[0] = p2[0] = float(c[0])
+            _follow_core(c, p1, v1, 1, float(c[0]), 0.0, 0.05, vmax, amax)
+            ref_core(c, p2, v2, 1, float(c[0]), 0.0, 0.05, vmax, amax)
+            assert np.array_equal(p1, p2) and np.array_equal(v1, v2)
+
+
+# ───────── 2026-12-01 段4: 停車の真ん中で区切って並べて作る（結果は == で同じ） ─────────
+
+
+def _low_array(runs: list[tuple[int, int]], n: int) -> np.ndarray:
+    low = np.zeros(n, dtype=bool)
+    for s, e in runs:
+        low[s:e] = True
+    return low
+
+
+def test_split_rows_cuts_inside_long_stops_near_equal_split_points() -> None:
+    from tests.research.fwd_plan import split_rows  # noqa: PLC0415
+
+    n = 6000  # 300 s
+    # 停車 3 つ（長さ 300 行 = 15 s）と短い停車 1 つ（100 行 = 5 s）
+    low = _low_array([(1000, 1300), (2500, 2600), (3000, 3300), (4600, 4900)], n)
+    cuts = split_rows(low, period_s=DT, workers=3, before_s=5.0, after_s=8.0, min_segment_s=20.0)
+    assert len(cuts) == 2 and cuts == sorted(cuts)
+    for c in cuts:  # 切る行は停車の [始め + before, 終わり − after] の中
+        assert any(s + 100 <= c <= e - 160 for s, e in [(1000, 1300), (3000, 3300), (4600, 4900)])
+    assert all(not (2500 <= c < 2600) for c in cuts)  # 短い停車は切らない
+    # workers 等分の位置（2000・4000）に近い停車が選ばれる
+    assert cuts[0] < 3000 <= cuts[1] or cuts[0] < 1300 + 1
+
+
+def test_split_rows_returns_nothing_when_not_splittable() -> None:
+    from tests.research.fwd_plan import split_rows  # noqa: PLC0415
+
+    kw = dict(period_s=DT, before_s=5.0, after_s=8.0, min_segment_s=20.0)
+    n = 6000
+    assert split_rows(_low_array([(1000, 1300)], n), workers=1, **kw) == []  # 並べない
+    assert split_rows(_low_array([], n), workers=3, **kw) == []  # 停車がない
+    assert split_rows(_low_array([(1000, 1250)], n), workers=3, **kw) == []  # 短い（13 s 未満）
+    assert split_rows(_low_array([(0, 300), (5700, 6000)], n), workers=3, **kw) == []  # 端の停車
+    # 区間が短くなる（min_segment_s ＝ 100 s）切り方はしない
+    low = _low_array([(1000, 1300)], n)
+    assert split_rows(low, workers=2, **dict(kw, min_segment_s=100.0)) == []
+
+
+def test_split_rows_does_not_cut_one_stop_twice() -> None:
+    from tests.research.fwd_plan import split_rows  # noqa: PLC0415
+
+    n = 6000
+    low = _low_array([(2000, 2400)], n)
+    cuts = split_rows(low, period_s=DT, workers=4, before_s=5.0, after_s=8.0, min_segment_s=1.0)
+    assert len(cuts) == 1
+
+
+def test_split_margins_never_smaller_than_constants() -> None:
+    from tests.research import fwd_plan as fp  # noqa: PLC0415
+
+    b, a = fp._split_margins(
+        period_s=DT, stop_horizon_s=0.5, brake_lag_s=0.3, launch_release_lead_s=2.0,
+        launch_short_stop_s=5.0,
+    )
+    assert b >= fp.SPLIT_BEFORE_S and a >= fp.SPLIT_AFTER_S
+    assert fp.MIN_SPLIT_STOP_S == fp.SPLIT_BEFORE_S + fp.SPLIT_AFTER_S
+    # 先読みが長いと余白が増える（停車の長さの判定・発進の離しの先読み）
+    b2, a2 = fp._split_margins(
+        period_s=DT, stop_horizon_s=0.5, brake_lag_s=0.3, launch_release_lead_s=9.0,
+        launch_short_stop_s=12.0,
+    )
+    assert a2 > a and b2 > b
+
+
+def _plan_diffs(a: object, b: object, path: str = "plan") -> list[str]:
+    """計画の全部の属性（配列・統計・リスト）を == で比べる（cmp_plan.py と同じ考え）。"""
+    import dataclasses  # noqa: PLC0415
+
+    out: list[str] = []
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        x, y = np.asarray(a), np.asarray(b)
+        same = x.shape == y.shape and x.dtype == y.dtype and np.array_equal(x, y, equal_nan=True)
+        return [] if same else [path]
+    if type(a) is not type(b):
+        return [f"{path}: type"]
+    if dataclasses.is_dataclass(a):
+        for f in dataclasses.fields(a):
+            out += _plan_diffs(getattr(a, f.name), getattr(b, f.name), f"{path}.{f.name}")
+    elif isinstance(a, (list, tuple)):
+        if len(a) != len(b):
+            return [f"{path}: len"]
+        for i, (x, y) in enumerate(zip(a, b, strict=True)):
+            out += _plan_diffs(x, y, f"{path}[{i}]")
+    elif isinstance(a, dict):
+        if a.keys() != b.keys():
+            return [f"{path}: keys"]
+        for k in a:
+            out += _plan_diffs(a[k], b[k], f"{path}.{k}")
+    elif a != b and not (a != a and b != b):
+        out.append(f"{path}: {a!r} vs {b!r}")
+    return out
+
+
+def _cycles_ref(t: float) -> float:
+    """停車 16 s → 加速 → 速度の揺れ → 減速、を 70 s ごとに 5 回（最後は停車で終わる）。"""
+    tc = t % 70.0
+    if t >= 350.0 or tc < 16.0:
+        return 0.0
+    u = tc - 16.0
+    if u < 10.0:
+        return 5.0 * u
+    if u < 40.0:
+        return 50.0 + 6.0 * math.sin((u - 10.0) / 4.0)
+    return max(50.0 - 5.0 * (u - 40.0), 0.0) if u < 50.0 else 0.0
+
+
+@pytest.fixture
+def _split_small(monkeypatch):
+    from tests.research import fwd_plan as fp  # noqa: PLC0415
+
+    monkeypatch.setattr(fp, "MIN_SPLIT_DURATION_S", 100.0)
+    monkeypatch.setattr(fp, "MIN_SPLIT_SEGMENT_S", 60.0)
+    fp.LAST_SPLIT.clear()
+    yield fp
+    monkeypatch.setattr(fp, "PLAN_WORKERS", 1)
+    fp.LAST_SPLIT.clear()
+
+
+def test_split_build_equals_single_build_in_every_attribute(_split_small) -> None:
+    """区切って（3 つのプロセスで）作った計画が、1 本で作った計画と全部の属性で == になる。"""
+    fp = _split_small
+    kw = dict(
+        _K13, predict_low_speed_sides=True, launch_shift_choose=True, launch_gap_tight=True,
+        preposition_enabled=True, switch_gap_compensate=True, switch_gap_min_loss=True,
+        stop_horizon_s=0.5, stop_lead=True,
+    )
+    whole = plan_for(_cycles_ref, 420.0, _table13(), **kw)
+    assert fp.LAST_SPLIT == {}  # PLAN_WORKERS が 1 のとき区切りの記録は作らない
+    fp.PLAN_WORKERS = 3
+    split = plan_for(_cycles_ref, 420.0, _table13(), **kw)
+    assert fp.LAST_SPLIT["segments"] == 3 and len(fp.LAST_SPLIT["cuts"]) == 2
+    assert _plan_diffs(whole, split) == []
+    assert whole.return_gap.n_switches > 5  # 切り替えが実際にある（空の一致ではない）
+    assert whole.launch_shift is not None and whole.launch_shift.n_launch >= 4
+
+
+def test_split_build_equals_single_without_optional_features(_split_small) -> None:
+    fp = _split_small
+    whole = plan_for(_cycles_ref, 420.0, linear_table(), return_gap_enabled=True)
+    fp.PLAN_WORKERS = 2
+    split = plan_for(_cycles_ref, 420.0, linear_table(), return_gap_enabled=True)
+    assert fp.LAST_SPLIT["segments"] == 2
+    assert _plan_diffs(whole, split) == []
+
+
+def test_split_is_skipped_for_short_modes_and_private_arguments(_split_small) -> None:
+    fp = _split_small
+    fp.PLAN_WORKERS = 3
+    plan_for(_cycles_ref, 60.0, linear_table(), return_gap_enabled=True)  # 短いモード
+    assert fp.LAST_SPLIT["segments"] == 1 and "短いモード" in fp.LAST_SPLIT["reason"]
+    p = plan_for(_cycles_ref, 420.0, linear_table(), _rows=(0, 8401))  # 内部用の引数がある
+    assert fp.LAST_SPLIT["segments"] == 1 and len(p.effort_pct) == 8401
+    # 切れる停車が無い（停車が 13 s 未満）モードも 1 本
+    plan_for(lambda t: 30.0 + 10.0 * math.sin(t / 30.0), 420.0, linear_table())
+    assert fp.LAST_SPLIT["segments"] == 1
+
+
+def test_rows_option_builds_the_same_rows_as_whole_plan() -> None:
+    """`_rows`（区間だけ作る内部用の引数）の行は、全体の同じ行と == で同じ（停車の中から）。"""
+    whole = plan_for(_cycles_ref, 210.0, _table13(), **_K13)
+    lo = 1460  # 73 s（2 周期目の停車 70〜86 s の 3 s 目。切る行 75 s の SPLIT_OVERLAP_S 前）
+    n = len(whole.effort_pct) - lo
+    part = plan_for(_cycles_ref, 210.0, _table13(), _rows=(lo, n), **_K13)
+    assert np.array_equal(part.t_s, whole.t_s[lo:])
+    # 切る行（75 s ＝ 先頭から 40 行後）以降は全体と同じ
+    keep = slice(lo + 40, None)
+    assert np.array_equal(part.effort_pct[40:], whole.effort_pct[keep])
+    assert np.array_equal(part.flag[40:], whole.flag[keep])
+    assert np.array_equal(part.need_accel_kmhs[40:], whole.need_accel_kmhs[keep])
+
+
+def test_acc_logs_increments_only_when_logging(monkeypatch) -> None:
+    from tests.research import fwd_plan as fp  # noqa: PLC0415
+
+    st = fp.ReturnGapStats()
+    fp._acc(st, "cut_s", 0.1)
+    fp._acc(st, "cut_s", 0.2)
+    assert st.cut_s == 0.1 + 0.2 and "_incs" not in st.__dict__
+    monkeypatch.setattr(fp, "_LOG_INCS", True)
+    fp._acc(st, "delayed_s", 0.05)
+    assert st.__dict__["_incs"] == [("delayed_s", 0.05)]
+    assert fp._replay([st], "delayed_s") == 0.05 and fp._replay([st], "cut_s") == 0.0
+
+
+def test_replay_adds_in_the_same_order_as_one_long_accumulation() -> None:
+    from tests.research import fwd_plan as fp  # noqa: PLC0415
+
+    xs = [0.1, 0.2, 0.7, 0.35, 0.05, 0.9, 0.15]
+    one = 0.0
+    for x in xs:
+        one += x
+    a, b = fp.ReturnGapStats(), fp.ReturnGapStats()
+    a.__dict__["_incs"] = [("cut_s", x) for x in xs[:3]]
+    b.__dict__["_incs"] = [("cut_s", x) for x in xs[3:]]
+    assert fp._replay([a, b], "cut_s") == one  # 区間ごとの合計を足すのではなく足し直す
+
+
+def test_pedal_cmd_and_shift_pos_use_global_row_numbers() -> None:
+    """全体の列の補間の座標（idx0）。区間の列に idx0 を渡すと、全体の列と丸めまで同じ。"""
+    from tests.research import fwd_plan as fp  # noqa: PLC0415
+
+    rng = np.random.default_rng(0)
+    cmd = 4.0 + np.abs(np.cumsum(rng.normal(0.0, 1.0, 5000)))
+    whole = fp._pedal_cmd(cmd, 0.17, 4.0, DT)
+    part = fp._pedal_cmd(cmd[3000:], 0.17, 4.0, DT, idx0=3000)
+    assert np.array_equal(part[5:], whole[3005:])
+    w2 = fp._shift_pos(cmd, 2.3)
+    p2 = fp._shift_pos(cmd[3000:], 2.3, 3000)
+    assert np.array_equal(p2[5:], w2[3005:])

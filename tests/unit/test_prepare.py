@@ -364,3 +364,49 @@ async def test_sequence_prepare_cancel_stops_all_plan_processes(tmp_path: Path) 
     assert mgr.prepare is None and not prep.plan_dir.exists()
     await asyncio.sleep(0.3)
     assert len(lines(plan_log)) == jm.PLAN_PARALLEL_MAX  # 4 本目は起動されない
+
+
+# ── 計画の区切り（--plan-workers。2026-12-01 段4） ───────────────────
+
+
+def test_build_plan_command_plan_workers(tmp_path: Path) -> None:
+    kw = {"vehicles_dir": tmp_path, "common_path": tmp_path / "c.yaml", "python": "py"}
+    one = jm.build_plan_command("v1", "M", tmp_path / "1.pkl", **kw)
+    assert "--plan-workers" not in one  # 既定（1）は今までと同じコマンド
+    three = jm.build_plan_command("v1", "M", tmp_path / "1.pkl", plan_workers=3, **kw)
+    i = three.index("--plan-workers")
+    assert three[i : i + 2] == ["--plan-workers", "3"] and i > three.index("--plan-only")
+    assert three[:i] + three[i + 2 :] == one
+
+
+async def test_plan_workers_only_when_one_plan_in_preparation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """準備の中の計画が 1 本なら PLAN_SPLIT_WORKERS で区切って並べ、複数本が同時に走るなら 1 本ずつ。"""
+    seen: list[tuple[str, int]] = []
+    plan_log = tmp_path / "plans.log"
+
+    def fake_build(vehicle_id: str, mode_name: str, out: Path, **kw: Any) -> list[str]:
+        seen.append((mode_name, kw.get("plan_workers", 1)))
+        return [sys.executable, FAKE_PLAN, str(out), mode_name, "ok", str(plan_log)]
+
+    monkeypatch.setattr(jm, "build_plan_command", fake_build)
+    mgr = jm.JobManager(
+        vehicles_dir=tmp_path / "vehicles", common_path=tmp_path / "c.yaml", recorder=FakeRecorder(),
+        command_factory=lambda vehicle_id: [sys.executable, FAKE_SERVE, str(runner_log(tmp_path)), "0"],
+        kill_timeout_s=5.0,
+    )
+    await mgr.start_init_only("v1")
+    await mgr.wait_idle(30)
+    await mgr.start_prepare_mode("v1", "mid", "WLTP")
+    await wait_state(mgr, jm.PREP_READY)
+    assert seen == [("WLTP", jm.PLAN_SPLIT_WORKERS)] and jm.PLAN_SPLIT_WORKERS == 3
+    await mgr.cancel_prepare()
+    seen.clear()
+    await mgr.start_prepare_sequence("v1", "seq", "SEQ", seq_steps(["A", "B", "A"]), 1)  # 重複は 1 本（A・B の 2 本）
+    await wait_state(mgr, jm.PREP_READY)
+    assert sorted(seen) == [("A", 1), ("B", 1)]
+    await mgr.cancel_prepare()
+    seen.clear()
+    await mgr.start_prepare_sequence("v1", "seq", "SEQ", seq_steps(["A", "A"]), 1)  # 同じモードだけなら 1 本
+    await wait_state(mgr, jm.PREP_READY)
+    assert seen == [("A", jm.PLAN_SPLIT_WORKERS)]
+    await mgr.cancel_prepare()

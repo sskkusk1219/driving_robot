@@ -29,6 +29,7 @@ import dataclasses
 import logging
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -266,6 +267,21 @@ def _paths(vehicle_id: str, vehicles_dir: Path) -> tuple[Path, Path, Path, Path,
     return root, root / "vehicle.yaml", root / ".work", root / "models", root / "data"
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    """同じフォルダの一時ファイルへ書いてから ``os.replace`` で置き換える。
+
+    同じ車の合成 yaml を複数のプロセスが同時に作り直しても（計画プロセスの並列など）、他のプロセスが
+    書きかけのファイルを読んで設定エラーにならないようにする。一時ファイル名はプロセス・呼び出しごとに違う。
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def load_vehicle_config(
     vehicle_id: str, *, vehicles_dir: Path, common_path: Path, validate: bool = True
 ) -> tuple[ResearchConfig, Path]:
@@ -299,10 +315,10 @@ def load_vehicle_config(
     work.mkdir(parents=True, exist_ok=True)
     data.mkdir(parents=True, exist_ok=True)
     merged_path = work / "merged.yaml"
-    merged_path.write_text(
+    _write_text_atomic(
+        merged_path,
         "# vehicles/<車ID>/.work/merged.yaml（共通 + 車両の合成。config_store が毎回作り直す。"
         "手で直さない）\n" + _dump(merged),
-        encoding="utf-8",
     )
     cfg = load_config(merged_path)
     cfg.src_only = src_only  # type: ignore[attr-defined]  # patches の ign_off が読む（core の検証に通さない値）

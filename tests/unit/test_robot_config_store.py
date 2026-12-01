@@ -205,3 +205,75 @@ def test_repo_common_yaml_has_no_vehicle_keys() -> None:
         if cs.is_vehicle_key(f"{sec}.{k}")
     ]
     assert not leaks, f"共通設定に車両キーがあります: {leaks}"
+
+
+# ---- 合成 yaml は一時ファイル → os.replace で置き換える（2026-12-01 段4） ----
+
+
+def test_merged_yaml_written_atomically_without_leftover_tmp(tree: dict[str, Path]) -> None:
+    _, merged = _load(tree)
+    first = merged.read_text(encoding="utf-8")
+    _, merged2 = _load(tree)
+    assert merged2 == merged
+    assert merged.read_text(encoding="utf-8") == first  # 中身は同じ
+    assert first.startswith("# vehicles/<車ID>/.work/merged.yaml")
+    left = sorted(p.name for p in merged.parent.iterdir())
+    assert left == ["merged.yaml"]  # 一時ファイルは残らない
+
+
+def test_write_text_atomic_removes_tmp_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "merged.yaml"
+    target.write_text("old", encoding="utf-8")
+
+    def boom(src, dst):  # noqa: ANN001, ANN202
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(cs.os, "replace", boom)
+    with pytest.raises(OSError, match="replace failed"):
+        cs._write_text_atomic(target, "new")
+    assert target.read_text(encoding="utf-8") == "old"  # 元のファイルは壊れない
+    assert [p.name for p in tmp_path.iterdir()] == ["merged.yaml"]
+
+
+def test_write_text_atomic_tmp_names_differ_per_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names: list[str] = []
+    real = cs.os.replace
+
+    def spy(src, dst):  # noqa: ANN001, ANN202
+        names.append(Path(src).name)
+        real(src, dst)
+
+    monkeypatch.setattr(cs.os, "replace", spy)
+    cs._write_text_atomic(tmp_path / "m.yaml", "a")
+    cs._write_text_atomic(tmp_path / "m.yaml", "b")
+    assert len(set(names)) == 2
+    assert all(n.startswith("m.yaml.") and n.endswith(".tmp") for n in names)
+    assert (tmp_path / "m.yaml").read_text(encoding="utf-8") == "b"
+
+
+def test_concurrent_loads_never_read_a_half_written_merged_yaml(tree: dict[str, Path]) -> None:
+    """同じ車の設定を同時に読み込み直しても、他のスレッドが書きかけを読んで設定エラーにならない。"""
+    import threading  # noqa: PLC0415
+
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            for _ in range(15):
+                cfg, _m = _load(tree)
+                assert cfg.pid.kp == 1.5
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    work = tree["vehicles"] / "car_a" / ".work"
+    assert sorted(p.name for p in work.iterdir()) == ["merged.yaml"]

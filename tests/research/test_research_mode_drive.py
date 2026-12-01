@@ -3010,3 +3010,57 @@ async def test_cross_pedal_dob_not_updated_and_reset_on_enter_and_exit(
     run.dob.d_brake = 3.0
     run._cross_pedal_row(t + 0.1, ref, ref + 0.1, e, c10, 0)  # noqa: SLF001
     assert run.dob.d_brake == 3.0
+
+
+# ── 2026-12-01 段3: 基準車速を時刻の配列でまとめて引く（at_many は at と == で同じ） ──
+
+
+def _random_times(rng: np.random.Generator, knots: list[float]) -> np.ndarray:
+    lo, hi = knots[0], knots[-1]
+    return np.concatenate([
+        rng.uniform(lo - 5.0, hi + 5.0, 300),  # 範囲外を含む
+        np.array(knots),  # 格子点ちょうど
+        np.array(knots) + 1e-12,
+        np.array(knots) - 1e-12,
+        np.array([lo, hi, lo - 1.0, hi + 1.0]),
+        np.round(rng.uniform(lo, hi, 200), 2),
+    ])
+
+
+def test_reference_speed_at_many_equals_at() -> None:
+    rng = np.random.default_rng(0)
+    pts = [(0.0, 0.0), (1.0, 10.0), (1.0, 12.0), (3.0, 10.0), (3.7, 4.2), (4.0, 0.0), (9.0, 30.5)]
+    ref = mdmod.ReferenceSpeed(_mode(pts))  # 同じ時刻の点（dt <= 0）を含む
+    t = _random_times(rng, [p[0] for p in pts])
+    got = ref.at_many(t)
+    assert got.shape == t.shape
+    for x, y in zip(t.tolist(), got.tolist(), strict=True):
+        assert ref.at(x) == y
+    # 2 次元でも同じ形・同じ値
+    t2 = t[:500].reshape(25, 20)
+    assert np.array_equal(ref.at_many(t2), np.array([[ref.at(x) for x in r] for r in t2.tolist()]))
+    one = mdmod.ReferenceSpeed(_mode([(2.0, 7.0)]))
+    assert np.array_equal(one.at_many(np.array([1.0, 2.0, 3.0])), np.array([7.0, 7.0, 7.0]))
+
+
+def test_smoothed_reference_at_many_equals_at() -> None:
+    rng = np.random.default_rng(1)
+    pts = [(0.0, 0.0), (2.0, 0.0), (6.0, 20.0), (9.0, 20.0), (12.0, 0.0), (15.0, 0.0)]
+    for kw in ({}, {"max_offset_kmh": 0.5}, {"brake_from_kmhs": 1.0, "brake_to_kmhs": 3.0}):
+        ref = mdmod.SmoothedReference(_mode(pts), 0.5, **kw)
+        t = _random_times(rng, [p[0] for p in pts])
+        got = ref.at_many(t)
+        for x, y in zip(t.tolist(), got.tolist(), strict=True):
+            assert ref.at(x) == y
+
+
+def test_eval_ref_uses_at_many_and_matches_scalar_path() -> None:
+    from tests.research.fwd_plan import _eval_ref  # noqa: PLC0415
+
+    rng = np.random.default_rng(2)
+    pts = [(0.0, 0.0), (1.0, 10.0), (3.0, 10.0), (3.7, 4.2), (4.0, 0.0), (9.0, 30.5)]
+    t = np.round(rng.uniform(-1.0, 11.0, (40, 7)), 4)
+    for ref in (mdmod.ReferenceSpeed(_mode(pts)), mdmod.SmoothedReference(_mode(pts), 0.3)):
+        fast = _eval_ref(ref.at, t)
+        slow = _eval_ref(lambda x, r=ref: r.at(x), t)  # at_many を持たない関数は 1 点ずつ
+        assert np.array_equal(fast, slow)

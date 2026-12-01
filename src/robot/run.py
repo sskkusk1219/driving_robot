@@ -115,6 +115,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--plan-out", type=Path, metavar="PATH", help="--plan-only の書き出し先（pickle）")
     p.add_argument(
+        "--plan-workers",
+        type=int,
+        default=1,
+        metavar="N",
+        help="--plan-only の計画を、停車の真ん中で区切って N 個のプロセスで並べて作る（既定 1 ＝ 1 本。結果は同じ）",
+    )
+    p.add_argument(
         "--plan-in",
         type=Path,
         metavar="PATH",
@@ -598,10 +605,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.steps or args.interactive or args.schedule or args.schedule_file or args.plan_in:
             parser.error("--plan-only は --steps・--interactive・--schedule・--plan-in と同時に使えません")
         args.plan_out = args.plan_out.resolve()
+        if args.plan_workers < 1:
+            parser.error("--plan-workers は 1 以上です")
     elif not (args.steps or args.interactive or args.schedule or args.schedule_file):
         parser.error("--steps・--interactive・--schedule・--schedule-file・--serve・--plan-only のどれかが要ります")
     elif args.plan_out is not None:
         parser.error("--plan-out は --plan-only のときだけ使えます")
+    if args.plan_workers != 1 and not args.plan_only:
+        parser.error("--plan-workers は --plan-only のときだけ使えます")
     if args.plan_in is not None:
         args.plan_in = args.plan_in.resolve()
     args.vehicles_dir = args.vehicles_dir.resolve()

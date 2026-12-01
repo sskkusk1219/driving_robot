@@ -1,4 +1,4 @@
-# 移植元: tests/research/fwd_plan.py（scripts/port_research.py が 2026-11-19 に写した。tests の commit 4c80595+未コミットの変更あり）。手で直さない  # noqa: E501
+# 移植元: tests/research/fwd_plan.py（scripts/port_research.py が 2026-12-01 に写した。tests の commit 6ef20b9+未コミットの変更あり）。手で直さない  # noqa: E501
 """基準車速 → 開度の列（走る前に解く）。順モデルの表（C7）を逆に引いて作る（段2g）。
 
 表の定義（Apollo の形）は「時刻 t の車速 × 時刻 t の指令の開度 → 時刻 t + L の加速度」。
@@ -50,6 +50,7 @@ accel ≧ 要る加速度になる最初の u を探す。戻しの軸だけ・�
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -69,6 +70,9 @@ from src.robot.core.fwd_map import (
     POINT_OUT,
     POINT_WEIGHTED,
     ForwardTable,
+    _clip,
+    _release_weights,
+    _row_weights,
 )
 
 DEFAULT_CONTROL_PERIOD_S = 0.05
@@ -123,10 +127,29 @@ FLAG_LABELS = {
 
 
 def _eval_ref(ref_at: Callable[[float], float], times: np.ndarray) -> np.ndarray:
-    """スカラー関数 ref_at を時刻の配列で評価する（同じ時刻は 1 回だけ呼ぶ）。"""
+    """スカラー関数 ref_at を時刻の配列で評価する（同じ時刻は 1 回だけ呼ぶ）。
+    2026-12-01 段1: build_plan の中では、同じ関数オブジェクト・同じ時刻なら前の結果を使い回す。"""
+    if _PLAN_DEPTH == 0:
+        return _eval_ref_impl(ref_at, times)
+    key = (id(ref_at), _memo_arr(times))
+    hit = _memo_get("eval_ref", key)
+    if hit is not None:
+        return hit[0].copy()
+    out = _eval_ref_impl(ref_at, times)
+    _PLAN_MEMO[("eval_ref", key)] = (out.copy(), ref_at)  # ref_at を持たせて id の使い回しを防ぐ
+    return out
+
+
+def _eval_ref_impl(ref_at: Callable[[float], float], times: np.ndarray) -> np.ndarray:
     flat = np.round(times.reshape(-1), 9)
     uniq, inv = np.unique(flat, return_inverse=True)
-    vals = np.array([ref_at(float(x)) for x in uniq], dtype=float)
+    # 2026-12-01 段3: ref_at が at_many（時刻の配列 → 値の配列。各要素は at と == で同じ）を持つ
+    # オブジェクトの at なら、まとめて引く。無ければ今までどおり 1 点ずつ
+    many = getattr(getattr(ref_at, "__self__", None), "at_many", None)
+    if many is not None and getattr(ref_at, "__name__", "") == "at":
+        vals = np.asarray(many(uniq), dtype=float)
+    else:
+        vals = np.array([ref_at(float(x)) for x in uniq], dtype=float)
     return vals[inv].reshape(times.shape)
 
 
@@ -280,6 +303,9 @@ RULE_PEAK_RANGE_S: float | None = 2.0
 # いつ決め直すか: 急な踏み替えを含む手順2 の走りができたら。
 # 山（_rule_peak）と谷（_valley_boost_gain_robust）で使う
 PEAK_ROBUST_LAG_ROWS: int = 1
+# 2026-12-01 段3: True なら山・谷・発進のずらしの採点を段3 より前の候補ごとの経路で行う
+# （テストの比較用。本番は False ＝ 候補 × 行の 2 次元でまとめて表を引く。結果は == で同じ）
+_ROWWISE_SCORING: bool = False
 # 2026-10-27 段12 谷: switch_gap_valley_robust が true のとき、谷の倍率 f をまず粗くこの刻みで
 # 全部採点し、最小の格子点のまわりを黄金分割探索で詰める。
 # 仮の値（根拠なし）。粗く見る刻み。2026-10-27 机上で AMA 12・US06 16・UDDS 9 の谷のうち点数の極小が
@@ -308,9 +334,13 @@ class PedalTrack:
     brake_effect_lag_s: float = DEFAULT_PEDAL_BRAKE_EFFECT_LAG_S
 
 
-def _pedal_cmd(cmd: np.ndarray, delay_s: float, mn: float, period_s: float) -> np.ndarray:
-    """指令の列を delay だけ遅らせ（直線補間）、min で下限にする。"""
-    idx = np.arange(len(cmd), dtype=float)
+def _pedal_cmd(
+    cmd: np.ndarray, delay_s: float, mn: float, period_s: float, idx0: int = 0
+) -> np.ndarray:
+    """指令の列を delay だけ遅らせ（直線補間）、min で下限にする。
+    idx0 ＝ 列の先頭の全体の行番号（2026-12-01 段4。補間の座標を全体の行番号で作る。丸めが
+    全体で作ったときと == になる。既定 0 は今までと同じ）。"""
+    idx = np.arange(len(cmd), dtype=float) + idx0 if idx0 else np.arange(len(cmd), dtype=float)
     return np.maximum(np.interp(idx - delay_s / period_s, idx, cmd), mn)
 
 
@@ -332,7 +362,9 @@ def _follow_core(
         if v != 0.0 or x != tgt:  # 静止して着いている行は動かない
             for _ in range(PEDAL_TRACK_SUBSTEPS):
                 e = tgt - x
-                vd = min(vmax, sqrt(2.0 * amax * abs(e)))
+                vd = sqrt(2.0 * amax * abs(e))
+                if not vd < vmax:  # min(vmax, vd) と同じ（同じなら vmax）
+                    vd = vmax
                 if e < 0.0:
                     vd = -vd
                 dv = vd - v
@@ -347,12 +379,12 @@ def _follow_core(
 
 def _follow_pedal(
     cmd: np.ndarray, p0: float | None, delay_s: float, vmax: float, amax: float, mn: float,
-    period_s: float, *, vlog: np.ndarray | None = None,
+    period_s: float, *, vlog: np.ndarray | None = None, idx0: int = 0,
 ) -> np.ndarray:
     """指令の列 → 位置の列（`stage10_pedal_track` の当てはめと同じ）。指令は delay だけ遅らせ
     （直線補間）、min で下限。動き方は `_follow_core`。vlog を渡すと各行の速さも書く。"""
     n = len(cmd)
-    c = _pedal_cmd(cmd, delay_s, mn, period_s)
+    c = _pedal_cmd(cmd, delay_s, mn, period_s, idx0)
     pos = np.empty(n)
     pos[0] = float(max(cmd[0], mn)) if p0 is None else float(p0)
     vl = np.zeros(n) if vlog is None else vlog
@@ -392,6 +424,7 @@ def track_pedal_position(
     brake_min_pct: float,
     accel_p0: float | None = None,
     brake_p0: float | None = None,
+    idx0: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """計画の列 effort（正＝アクセル・負＝ブレーキ・0＝両方 min）から、各ペダルの実際の位置を
     周期ごとに作る（2026-10-26 段10-1）。そのペダルでない行・0 の行の指令は min。遅れ → 速さの上限
@@ -401,11 +434,11 @@ def track_pedal_position(
     cmd_b = np.maximum(np.where(e < 0.0, -e, brake_min_pct), brake_min_pct)
     pa = _follow_pedal(
         cmd_a, accel_p0, track.accel_delay_s, track.accel_max_rate_pct_s,
-        track.accel_max_accel_pct_s2, accel_min_pct, period_s,
+        track.accel_max_accel_pct_s2, accel_min_pct, period_s, idx0=idx0,
     )
     pb = _follow_pedal(
         cmd_b, brake_p0, track.brake_delay_s, track.brake_max_rate_pct_s,
-        track.brake_max_accel_pct_s2, brake_min_pct, period_s,
+        track.brake_max_accel_pct_s2, brake_min_pct, period_s, idx0=idx0,
     )
     return pa, pb
 
@@ -435,6 +468,7 @@ def predicted_accel(
     launch_b: np.ndarray | None = None,
     stop_b: np.ndarray | None = None,
     creep: tuple[np.ndarray, np.ndarray] | None = None,
+    idx0: int = 0,
 ) -> np.ndarray:
     """車の時刻 j の加速度 [km/h/s]（2026-10-26 段10-1）。位置をペダルごとに effect_lag だけ後ろへ
     ずらし（直線補間）、アクセルが min 超ならアクセルの表、そうでなくブレーキが min 超ならブレーキ側
@@ -447,17 +481,21 @@ def predicted_accel(
     2026-10-28 段14 L1: creep ＝ (速度 [km/h] の昇順, クリープ加速度 [km/h/s])。None 以外なら、
     両ペダルが min 以下（位置 − min ≦ 0）で車速が速度の最後より小さい行の
     加速度を np.interp(v, 速度, 加速度) にする（先頭より小さい速度は先頭の値）。
-    None（既定）は今までと完全に同じ。"""
-    pa = _shift_pos(accel_pos, track.accel_effect_lag_s / period_s)
-    pb = _shift_pos(brake_pos, track.brake_effect_lag_s / period_s)
+    None（既定）は今までと完全に同じ。
+
+    2026-12-01 段4: idx0 ＝ 列の先頭の全体の行番号（`_shift_pos` の補間の座標。0 は同じ）。"""
+    pa = _shift_pos(accel_pos, track.accel_effect_lag_s / period_s, idx0)
+    pb = _shift_pos(brake_pos, track.brake_effect_lag_s / period_s, idx0)
     return _accel_by_pos(
         table, v, pa, pb, accel_min_pct, brake_min_pct, launch_a, stop_a, launch_b, stop_b, creep
     )
 
 
-def _shift_pos(pos: np.ndarray, lag_rows: float) -> np.ndarray:
-    """位置を lag_rows 行だけ後ろへずらす（直線補間）。"""
+def _shift_pos(pos: np.ndarray, lag_rows: float, idx0: int = 0) -> np.ndarray:
+    """位置を lag_rows 行だけ後ろへずらす（直線補間）。idx0 は `_pedal_cmd` と同じ。"""
     idx = np.arange(len(pos), dtype=float)
+    if idx0:
+        idx = idx + idx0
     return np.interp(idx - lag_rows, idx, pos)
 
 
@@ -498,6 +536,47 @@ def _accel_by_pos(
         both_min = (ua <= 0.0) & (ub <= 0.0) & (vv < float(cs[-1]))
         a_coast = np.where(both_min, np.interp(vv, cs, ck), a_coast)
     return np.where(ua > 0.0, a_acc, np.where(ub > 0.0, a_brk, a_coast))
+
+
+def _shift_pos_rows(pos: np.ndarray, lag_rows: float) -> np.ndarray:
+    """`_shift_pos` を候補（行）ごとにかけた 2 次元版（pos が 1 次元ならそのまま `_shift_pos`）。
+    各行は同じ x・同じ np.interp なので 1 次元の `_shift_pos` と == で同じ。2026-12-01 段3。"""
+    if pos.ndim == 1:
+        return _shift_pos(pos, lag_rows)
+    idx = np.arange(pos.shape[1], dtype=float)
+    x = idx - lag_rows
+    out = np.empty(pos.shape)
+    for r in range(pos.shape[0]):
+        out[r] = np.interp(x, idx, pos[r])
+    return out
+
+
+def predicted_accel_rows(
+    table: ForwardTable,
+    v: np.ndarray,
+    accel_pos: np.ndarray,
+    brake_pos: np.ndarray,
+    *,
+    track: PedalTrack,
+    accel_min_pct: float,
+    brake_min_pct: float,
+    period_s: float,
+    launch_a: np.ndarray | None = None,
+    stop_a: np.ndarray | None = None,
+    launch_b: np.ndarray | None = None,
+    stop_b: np.ndarray | None = None,
+    creep: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """`predicted_accel` を候補ごとの位置（accel_pos・brake_pos は (候補, 行) の 2 次元か、全候補で
+    同じ 1 次元）で 1 回にまとめた版（2026-12-01 段3）。v・launch_*・stop_* は行ごとの 1 次元。
+    表の引き（grid_accel・np.where・np.interp）は要素ごとの計算なので、各候補の行は
+    `predicted_accel` を候補ごとに呼んだ値と == で同じ。戻り値は (候補, 行)
+    （位置が両方 1 次元なら 1 次元）。"""
+    pa = _shift_pos_rows(accel_pos, track.accel_effect_lag_s / period_s)
+    pb = _shift_pos_rows(brake_pos, track.brake_effect_lag_s / period_s)
+    return _accel_by_pos(
+        table, v, pa, pb, accel_min_pct, brake_min_pct, launch_a, stop_a, launch_b, stop_b, creep
+    )
 
 
 def position_return_row(
@@ -556,6 +635,9 @@ class GapContext:
     # 2026-10-28 段14 L1: predict_creep_curve が true のときの (速度, クリープ加速度)。
     # None なら使わない
     creep_curve: tuple[np.ndarray, np.ndarray] | None = None
+    # 2026-12-01 段4: 計画の先頭の行の全体の行番号（区間だけ作るとき。全体の列を追う・ずらす
+    # 補間の座標を全体で作ったときと同じ丸めにする。0 は今までと同じ）
+    row0: int = 0
 
     def side_kw(self, lo: int = 0, hi: int | None = None) -> dict[str, Any]:
         """`predicted_accel` に渡す低速の表の側（行 lo〜hi の切り出し）とクリープの曲線。
@@ -833,7 +915,410 @@ class ForwardPlan:
         return count_pedal_switches(self._phases(include_stop))
 
 
-def build_plan(
+# 2026-12-01 段1（ProblemReport_20261201_計画づくりの高速化）: 一番外の build_plan の間だけ
+# 有効な覚え書き。
+# build_plan は 1 本の計画の中で入れ子に 9 回呼ばれ（発進の動かし・すき間・踏み替えの補正）、
+# 中身が同じ入力の計算を繰り返す。入力が同じなら前の結果を使い回す（結果は 1 ビットも変えない）。
+# 深さ 0 に戻ったら消す。build_plan の外から直接呼ばれたとき（テストなど）は使わない。
+_PLAN_MEMO: dict = {}
+_PLAN_DEPTH = 0
+_PLAN_MEMO_STATS: dict[str, list[int]] = {}  # 名前 -> [当たり, 呼び出し]（計測用）
+
+
+def _memo_arr(a: Any) -> tuple:
+    x = np.ascontiguousarray(a)
+    return (x.dtype.str, x.shape, x.tobytes())
+
+
+def _memo_get(name: str, key: tuple) -> Any:
+    st = _PLAN_MEMO_STATS.setdefault(name, [0, 0])
+    st[1] += 1
+    hit = _PLAN_MEMO.get((name, key))
+    if hit is not None:
+        st[0] += 1
+    return hit
+
+
+# ---------------------------------------------------------------------------------------------
+# 2026-12-01 段4（ProblemReport_20261201_計画づくりの高速化）: 停車の真ん中で区切って並べて作る。
+#
+# AMA（5,249 秒）の計画づくりは 1 本で 70 秒かかる。基準車速が停車速度以下の長い停車
+# （AMA は約 14 秒の停車が 40 回）の真ん中は、計画の行が全部「停車保持（FLAG_STOP）」で、前後の
+# 走りの影響が及ばない（下の「前後を見る範囲」）。そこで計画を停車の真ん中で区間に分け、区間ごとに
+# 別のプロセスで作ってつなぐ。結果は 1 ビットも変えない（全体を 1 本で作った計画と == で同じ）。
+#
+# 区間の作り方: 基準・停車の基準（ref_at・stop_ref_at）は区間に合わせてずらさない（浮動小数の
+# 丸めが変わるため）。代わりに `_rows` ＝ (先頭の行, 行数) を渡し、時刻を全体の行番号 × period_s で
+# 作る（全体と == で同じ時刻）。区間 k は切る行 c_k〜c_{k+1} を作る部分で、前後に SPLIT_OVERLAP_S 秒
+# ずつ（停車の中を）余分に作り、使うのは c_k〜c_{k+1} の行だけ。
+#
+# 前後を見る範囲（秒。h0 ＝ stop_horizon_s・la/lb ＝ アクセル/ブレーキの遅れ・W ＝ need_window_s）。
+# 切る行 c は、停車（基準と停車の基準が両方とも停車速度以下の連なり [s, e)）の中で
+#   c ≥ s ＋ SPLIT_BEFORE_S、c ≤ e − SPLIT_AFTER_S
+# にする。SPLIT_BEFORE_S・SPLIT_AFTER_S は下の範囲から `_split_margins` が決める（既定の定数以上）。
+#   停車に入る側（c より前。区間 k の使う行は、区間 k の終わりが c ＋ OVERLAP で切れても変わらない）
+#     停車の判定 ref(t + h0)・停A ref(t + lb) ........................ 0.5 s + 遅れ
+#     ペダルの位置の追従（PedalTrack）: 区間の先頭の指令の位置から始めるので、停車保持の位置へ
+#       着いてから始まる必要がある（着いたら位置は指令と ==・数 s） ... SPLIT_SETTLE_S（3 s）
+#     停車前の踏み増し・停車へ向かう所の保持（stop_tail・stop_keep）は停車の手前の行だけ（c の手前）
+#   停車から出る側（c より後。区間 k+1 は c − OVERLAP から作る）
+#     停車の長さの判定（launch_short_stop_s ＝ 5 s: 区間で切れた長さも同じ側）……
+#                                         BEFORE・AFTER に OVERLAP を足して超える
+#     発進のブレーキを離す直線（_launch_release_ramp）: t_go − launch_release_lead_s 〜 t_go
+#       （t_go ＝ 動き出し t0 − lb）………………………… lb ＋ lead（2 s）
+#     発進のずらし（apply_launch_shift）: 停車保持の終わり（t0 − h0）の 2.5 s 前から。採点の
+#       ペダルの追従は更にその 40 行（2 s）前から始めるので、区間の先頭がそれより前 …
+#                                                      OVERLAP ＋ h0 ＋ 2.5 s ＋ 2 s
+#     発進の途中・先置き（0.2 s）・すき間（ReturnTime ≦ 数 s・切り替えの前後 2 s・
+#       遅れ ±1 行・RELEASE_WINDOW_S ＝ 3 s の戻し量の履歴）は t0 以降の行（区間 k+1 の中）
+#   窓・ぼかし: need_window_s ＝ 1 s（停車の中は基準が 0 で ref(t) と同じ）、
+#     ガウスのぼかし ff_hf_sigma_s（アクセルの連なりの中だけ。停車をまたがない）、
+#     基準のぼかし（SmoothedReference の σ）は ref_at の中（時刻はずらさないので影響なし。
+#     停車の判定は両方の基準が停車速度以下の行だけ使う）
+# 時刻を絶対値で持つ引数: launch_band の区間（_rows で行に直す）・_lead_extra などの配列
+# （区間の中で作るので渡さない）。区間をつなげない呼び方（_lead_extra・_need_add・_aux_out・
+# _choose_alt・_rows を渡す）は区切らない。
+# ---------------------------------------------------------------------------------------------
+PLAN_WORKERS: int = 1  # 同時に作る数。1 ＝ 今までどおり 1 本で作る（研究側の既定）
+SPLIT_OVERLAP_S = 2.0  # 区間の前後に余分に作る秒数（停車の中）
+SPLIT_SETTLE_S = 3.0  # 停車へ入ってからペダルの位置が停車保持の位置に着くまで（余裕込み）
+SPLIT_BEFORE_S = SPLIT_OVERLAP_S + SPLIT_SETTLE_S  # 停車の始まりから切る行まで（最短）
+# 切る行から停車の終わり（基準が動き出す行）まで（最短）。発進のずらしの採点の始め
+# ＝ OVERLAP ＋ h0(0.5) ＋ 2.5 ＋ 2.0 に余裕 1.0 を足して 8.0
+SPLIT_AFTER_S = 8.0
+MIN_SPLIT_STOP_S = SPLIT_BEFORE_S + SPLIT_AFTER_S  # 区切れる停車の長さの最短（13 s）
+MIN_SPLIT_DURATION_S = 300.0  # これより短いモードは区切らない
+MIN_SPLIT_SEGMENT_S = 100.0  # 区間の長さの最短（これより短くなる切り方はしない）
+LAST_SPLIT: dict[str, Any] = {}  # 直近の build_plan（外側の呼び出し）の区切りの記録（表示・確認用）
+
+# True の間は、統計の足し算（cut_s など）の足す値を記録する（区間をつなぐとき、全体で作った
+# ときと同じ順・同じ丸めで足し直すため。ワーカーの中だけ True にする）
+_LOG_INCS = False
+# fork する前に入れ、ワーカーが読む（引数を pickle しない）
+_SPLIT_JOB: dict[str, Any] | None = None
+
+
+def _acc(stats: Any, name: str, val: float) -> None:
+    """stats.name += val と同じ足し算。区切りの記録が要るときだけ val を残す。"""
+    setattr(stats, name, getattr(stats, name) + val)
+    if _LOG_INCS:
+        stats.__dict__.setdefault("_incs", []).append((name, val))
+
+
+def _split_margins(
+    *, period_s: float, stop_horizon_s: float, brake_lag_s: float, launch_release_lead_s: float,
+    launch_short_stop_s: float,
+) -> tuple[float, float]:
+    """切る行から停車の始まり・終わりまでに要る秒数 (before, after)。上の「前後を見る範囲」から
+    計算し、定数 SPLIT_BEFORE_S・SPLIT_AFTER_S より小さくはしない。"""
+    ov = SPLIT_OVERLAP_S
+    after = max(
+        SPLIT_AFTER_S,
+        ov + stop_horizon_s + LAUNCH_SHIFT_BEFORE_HOLD_END_S + 40 * period_s + 1.0,
+        brake_lag_s + launch_release_lead_s + stop_horizon_s + 1.0,
+        launch_short_stop_s + 1.0 - ov,
+    )
+    before = max(SPLIT_BEFORE_S, launch_short_stop_s + 1.0 - ov, stop_horizon_s + brake_lag_s + 1.0)
+    return before, after
+
+
+def split_rows(
+    low: np.ndarray, *, period_s: float, workers: int, before_s: float, after_s: float,
+    min_segment_s: float = MIN_SPLIT_SEGMENT_S,
+) -> list[int]:
+    """計画を区切る行（昇順・0 個以上）。low ＝ 行ごとの「基準と停車の基準が両方とも停車速度以下」。
+
+    切れる停車 ＝ low の連なり [s, e) のうち e が計画の終わりでなく、切る行の範囲
+    [s ＋ before, e − after] が空でないもの（長さが before ＋ after 以上）。区間が workers 個で
+    長さがそろうよう、計画を workers 等分した位置に一番近い切れる停車を、その位置（範囲の外なら
+    範囲の端）で切る。区間が min_segment_s 未満になる切り方・同じ停車を 2 回切る切り方はしない。
+    """
+    n = len(low)
+    if workers <= 1 or n == 0:
+        return []
+    b_rows = math.ceil(before_s / period_s - 1e-9)
+    a_rows = math.ceil(after_s / period_s - 1e-9)
+    edges = np.flatnonzero(np.diff(np.concatenate([[False], low, [False]]).astype(np.int8)))
+    cands: list[tuple[int, int]] = []
+    for s, e in zip(edges[0::2].tolist(), edges[1::2].tolist(), strict=True):
+        if e >= n:
+            continue
+        lo, hi = s + b_rows, e - a_rows
+        if lo <= hi:
+            cands.append((lo, hi))
+    if not cands:
+        return []
+    min_rows = math.ceil(min_segment_s / period_s)
+    cuts: list[int] = []
+    used: set[int] = set()
+    for j in range(1, workers):
+        target = n * j // workers
+        best_i, best_d = -1, None
+        for ci, (lo, hi) in enumerate(cands):
+            if ci in used:
+                continue
+            d = 0 if lo <= target <= hi else min(abs(target - lo), abs(target - hi))
+            if best_d is None or d < best_d:
+                best_i, best_d = ci, d
+        if best_i < 0:
+            break
+        lo, hi = cands[best_i]
+        used.add(best_i)
+        cuts.append(min(max(target, lo), hi))
+    cuts.sort()
+    # 区間が短すぎる切り方は外す（先頭・末尾との間隔も見る）
+    kept: list[int] = []
+    prev = 0
+    for c in cuts:
+        if c - prev >= min_rows and n - c >= min_rows:
+            kept.append(c)
+            prev = c
+    return kept
+
+
+class _SplitMismatch(Exception):
+    """区間をつなげない（全体で作ったときと同じにならない）とき。1 本で作り直す。"""
+
+
+def _split_worker(k: int) -> Any:
+    """ワーカー（fork した子）: 区間 k を作って返す。"""
+    global _LOG_INCS, _PLAN_DEPTH  # noqa: PLW0603
+    job = _SPLIT_JOB
+    assert job is not None
+    _LOG_INCS = True
+    _PLAN_DEPTH = 0
+    lo, n_rows = job["segments"][k]
+    return build_plan(
+        job["ref_at"], job["duration_s"], job["table"], **job["kwargs"], _rows=(lo, n_rows),
+    )
+
+
+def _cat_rows(parts: list[Any], bounds: list[tuple[int, int, int]], name: str) -> np.ndarray | None:
+    arrs = [getattr(p, name) for p in parts]
+    nones = [a is None for a in arrs]
+    if all(nones):
+        return None
+    if any(nones):
+        raise _SplitMismatch(name)
+    return np.concatenate(
+        [a[ka - lo : kb - lo] for a, (lo, ka, kb) in zip(arrs, bounds, strict=True)]
+    )
+
+
+def _replay(objs: list[Any], name: str) -> float:
+    """区間ごとに記録した足す値を、全体で作ったときと同じ順に足し直す。"""
+    total = 0.0
+    for o in objs:
+        for nm, x in o.__dict__.get("_incs", ()):
+            if nm == name:
+                total += x
+    return total
+
+
+def _merge_stats(
+    parts: list[Any], bounds: list[tuple[int, int, int]], period_s: float
+) -> dict[str, Any]:
+    """区間ごとの統計を、全体で作ったときと == になるように 1 つにする（ForwardPlan の引数）。"""
+    los = [b[0] for b in bounds]
+    out: dict[str, Any] = {}
+    pre = [p.preposition for p in parts]
+    if all(x is None for x in pre):
+        out["preposition"] = None
+    elif any(x is None for x in pre):
+        raise _SplitMismatch("preposition")
+    else:
+        n_pre = sum(int(round(x.prepos_s / period_s)) for x in pre)
+        out["preposition"] = PrepositionStats(
+            n_placed=sum(x.n_placed for x in pre), n_short=sum(x.n_short for x in pre),
+            n_no_time=sum(x.n_no_time for x in pre), n_not_needed=sum(x.n_not_needed for x in pre),
+            n_no_onset=sum(x.n_no_onset for x in pre), prepos_s=n_pre * period_s,
+        )
+    rg = [p.return_gap for p in parts]
+    if all(x is None for x in rg):
+        out["return_gap"] = None
+    elif any(x is None for x in rg):
+        raise _SplitMismatch("return_gap")
+    else:
+        # 補償（段7-c）に入ったか（comp_events > 0）が区間でそろわないと、全体では補償の経路を通る
+        # 一部の区間は通常の経路で作ったことになる → つながない
+        flags = {x.comp_events > 0 for x in rg}
+        if len(flags) > 1:
+            raise _SplitMismatch("comp_events")
+        m = ReturnGapStats(defaults_used=rg[0].defaults_used)
+        for nm in (
+            "n_switches", "n_cut", "n_delayed", "n_violations", "comp_events", "comp_new_trim_rows",
+            "n_rule_peak", "n_rule_valley", "n_min_peak", "n_valley_boost", "n_valley_f_capped",
+            "n_choose_back_peak", "n_choose_back_valley",
+        ):
+            setattr(m, nm, sum(getattr(x, nm) for x in rg))
+        m.cut_s = _replay(rg, "cut_s")
+        m.delayed_s = _replay(rg, "delayed_s")
+        m.comp_dv_kmh = _replay(rg, "comp_dv_kmh")
+        m.by_position = rg[0].by_position
+        for nm in ("rule_peak_spans", "rule_valley_spans", "min_peak_spans"):
+            spans = [
+                (a + lo, b + lo) for x, lo in zip(rg, los, strict=True)
+                for a, b in getattr(x, nm)
+            ]
+            setattr(m, nm, spans)
+        m.rule_switches = [
+            (r[0], *(v + lo for v in r[1:]))
+            for x, lo in zip(rg, los, strict=True) for r in x.rule_switches
+        ]
+        m.choose_log = [
+            (r[0] + lo, *r[1:]) for x, lo in zip(rg, los, strict=True) for r in x.choose_log
+        ]
+        out["return_gap"] = m
+    ls = [p.launch_shift for p in parts]
+    if all(x is None for x in ls):
+        out["launch_shift"] = None
+    elif any(x is None for x in ls):
+        raise _SplitMismatch("launch_shift")
+    else:
+        m2 = LaunchShiftStats(
+            n_launch=sum(x.n_launch for x in ls), n_rejected=sum(x.n_rejected for x in ls)
+        )
+        m2.deltas = [d for x in ls for d in x.deltas]
+        m2.scores = [sc for x in ls for sc in x.scores]
+        m2.band_events = [
+            (a + lo, d) for x, lo in zip(ls, los, strict=True) for a, d in x.band_events
+        ]
+        out["launch_shift"] = m2
+    for key in ("stop_tail_stats", "stop_keep_stats"):
+        st = [getattr(p, key) for p in parts]
+        if all(x is None for x in st):
+            out[key] = None
+        elif any(x is None for x in st):
+            raise _SplitMismatch(key)
+        else:
+            m3 = StopTailStats()
+            m3.intervals = sum(x.intervals for x in st)
+            m3.rows = sum(x.rows for x in st)
+            m3.gated_out_rows = sum(x.gated_out_rows for x in st)
+            m3.gate_used = st[0].gate_used
+            m3.deepen_sum_pct = _replay(st, "deepen_sum_pct")
+            m3.deepen_max_pct = max(x.deepen_max_pct for x in st)
+            with_iv = [x for x in st if x.intervals > 0]
+            m3.period_s = with_iv[0].period_s if with_iv else st[0].period_s
+            out[key] = m3
+    return out
+
+
+def _merge_plans(parts: list[Any], bounds: list[tuple[int, int, int]]) -> ForwardPlan:
+    """区間の計画をつなぐ。bounds[k] ＝ (区間 k の先頭の全体の行, 使う行の始め, 使う行の終わり
+    [終わりは含まない。全体の行番号])。"""
+    p0 = parts[0]
+    for p in parts[1:]:
+        if p.period_s != p0.period_s or p.side_rule != p0.side_rule:
+            raise _SplitMismatch("period/side_rule")
+    kw: dict[str, Any] = {
+        nm: _cat_rows(parts, bounds, nm)
+        for nm in (
+            "t_s", "effort_pct", "need_accel_kmhs", "flag", "stops_ahead", "stop_lead",
+            "side_accel", "side_brake", "switch_lead_s", "launch_midway", "launch_prep",
+            "launch_band", "stop_tail", "stop_keep",
+        )
+    }
+    stats = _merge_stats(parts, bounds, p0.period_s)
+    return ForwardPlan(
+        period_s=p0.period_s, side_rule=p0.side_rule,
+        coast_fill_runs=sum(p.coast_fill_runs for p in parts),
+        coast_fill_rows=sum(p.coast_fill_rows for p in parts),
+        **kw, **stats,
+    )
+
+
+def _try_split(args: tuple, kwargs: dict[str, Any]) -> ForwardPlan | None:
+    """区切って並べて作れるなら作る。作れない・作らないほうがよいなら None（1 本で作る）。"""
+    global _SPLIT_JOB  # noqa: PLW0603
+    LAST_SPLIT.clear()
+    if len(args) != 3 or any(k.startswith("_") for k in kwargs):
+        LAST_SPLIT.update(segments=1, reason="内部用の引数がある呼び方は区切らない")
+        return None
+    ref_at, duration_s, table = args
+    if kwargs.get("stop_horizon_s") is None:
+        return None
+    period_s = kwargs.get("period_s", DEFAULT_CONTROL_PERIOD_S)
+    if duration_s < MIN_SPLIT_DURATION_S:
+        LAST_SPLIT.update(segments=1, reason=f"短いモード（{MIN_SPLIT_DURATION_S:.0f} s 未満）")
+        return None
+    n = int(np.floor(duration_s / period_s + 1e-9)) + 1
+    t = np.arange(n) * period_s
+    stop_ref_at = kwargs.get("stop_ref_at")
+    low = _eval_ref(ref_at, t) <= STOP_SPEED_KMH
+    if stop_ref_at is not None:
+        low &= _eval_ref(stop_ref_at, t) <= STOP_SPEED_KMH
+    lb = _lag(kwargs.get("brake_lag_s"), table, "brake_lag_s", DEFAULT_BRAKE_LAG_S)
+    before_s, after_s = _split_margins(
+        period_s=period_s, stop_horizon_s=kwargs["stop_horizon_s"], brake_lag_s=lb,
+        launch_release_lead_s=kwargs.get("launch_release_lead_s", 2.0),
+        launch_short_stop_s=kwargs.get("launch_short_stop_s", 5.0),
+    )
+    cuts = split_rows(
+        low, period_s=period_s, workers=PLAN_WORKERS, before_s=before_s, after_s=after_s,
+    )
+    if not cuts:
+        LAST_SPLIT.update(segments=1, reason="切れる停車がない")
+        return None
+    ov = math.ceil(SPLIT_OVERLAP_S / period_s - 1e-9)
+    edges = [0, *cuts, n]
+    segments: list[tuple[int, int]] = []  # (先頭の行, 行数)
+    bounds: list[tuple[int, int, int]] = []
+    for k in range(len(edges) - 1):
+        lo = 0 if k == 0 else edges[k] - ov
+        hi = n if k == len(edges) - 2 else edges[k + 1] + ov
+        segments.append((lo, hi - lo))
+        bounds.append((lo, edges[k], edges[k + 1]))
+    import concurrent.futures as _cf  # noqa: PLC0415
+    import multiprocessing as _mp  # noqa: PLC0415
+    import sys as _sys  # noqa: PLC0415
+    import warnings as _warnings  # noqa: PLC0415
+
+    _SPLIT_JOB = {
+        "ref_at": ref_at, "duration_s": duration_s, "table": table, "kwargs": dict(kwargs),
+        "segments": segments,
+    }
+    try:
+        for stream in (_sys.stdout, _sys.stderr):  # fork した子が親の未出力の文字を二重に出さない
+            try:
+                stream.flush()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore", DeprecationWarning)  # 複数スレッドからの fork の注意
+            with _cf.ProcessPoolExecutor(
+                max_workers=min(PLAN_WORKERS, len(segments)), mp_context=_mp.get_context("fork")
+            ) as pool:
+                parts = list(pool.map(_split_worker, range(len(segments))))
+        plan = _merge_plans(parts, bounds)
+    except Exception as exc:  # noqa: BLE001 - 区切りに失敗したら 1 本で作る（結果は同じ）
+        why = f"{type(exc).__name__}: {exc}"
+        LAST_SPLIT.update(segments=1, reason=f"区切りに失敗して 1 本で作った: {why}")
+        return None
+    finally:
+        _SPLIT_JOB = None
+    LAST_SPLIT.update(segments=len(segments), cuts=list(cuts), reason="")
+    return plan
+
+
+def build_plan(*args: Any, **kwargs: Any) -> Any:
+    """`_build_plan_impl` を呼ぶ入口。外側の呼び出しの間だけ覚え書きを有効にする（段1）。
+    PLAN_WORKERS が 2 以上で切れる停車があれば、停車の真ん中で区切って並べて作る（段4）。"""
+    global _PLAN_DEPTH
+    if _PLAN_DEPTH == 0 and PLAN_WORKERS > 1:
+        out = _try_split(args, kwargs)
+        if out is not None:
+            return out
+    _PLAN_DEPTH += 1
+    try:
+        return _build_plan_impl(*args, **kwargs)
+    finally:
+        _PLAN_DEPTH -= 1
+        if _PLAN_DEPTH == 0:
+            _PLAN_MEMO.clear()
+
+
+def _build_plan_impl(
     ref_at: Callable[[float], float],
     duration_s: float,
     table: ForwardTable,
@@ -901,8 +1386,14 @@ def build_plan(
     _need_add: np.ndarray | None = None,
     _aux_out: dict[str, np.ndarray] | None = None,
     _choose_alt: tuple[np.ndarray, np.ndarray] | None = None,
+    _rows: tuple[int, int] | None = None,
 ) -> ForwardPlan:
     """基準車速から開度の列を作る（走る前に全時刻ぶんを解く）。
+
+    2026-12-01 段4: `_rows`（内部用）＝ (先頭の行 row0, 行数 n)。計画の一部の行だけを作る
+    （`_build_split` が停車の真ん中で区切った区間を別のプロセスで作る）。時刻は全体の行番号
+    （row0 + 0, 1, …）× period_s で、全体で作ったときと == で同じ。基準は区間に合わせてずらさない。
+    None は今までと完全に同じ。
 
     2026-10-30 段1 案 B: `coast_band_release_at_zero`。False は今までと完全に同じ。True は惰行の帯を
     「入る」側にだけ使う（`_band_hysteresis`）: 前の行がアクセルなら、要る加速度 − 惰行の加速度 > 0
@@ -1078,8 +1569,13 @@ def build_plan(
     creep = _creep_of(predict_creep_curve, creep_accel_speeds_kmh, creep_accel_kmhs)
     la = _lag(accel_lag_s, table, "accel_lag_s", DEFAULT_ACCEL_LAG_S)
     lb = _lag(brake_lag_s, table, "brake_lag_s", DEFAULT_BRAKE_LAG_S)
-    n = int(np.floor(duration_s / period_s + 1e-9)) + 1
-    t = np.arange(n) * period_s
+    if _rows is None:
+        n = int(np.floor(duration_s / period_s + 1e-9)) + 1
+        row0 = 0
+        t = np.arange(n) * period_s
+    else:
+        row0, n = _rows
+        t = (np.arange(n) + row0) * period_s
     if switch_lead and _lead_extra is None:
         common = {
             "accel_deadband_pct": accel_deadband_pct, "brake_deadband_pct": brake_deadband_pct,
@@ -1120,6 +1616,7 @@ def build_plan(
             "predict_creep_curve": predict_creep_curve,
             "creep_accel_speeds_kmh": creep_accel_speeds_kmh,
             "creep_accel_kmhs": creep_accel_kmhs,
+            "_rows": _rows,
         }
         first = build_plan(
             ref_at, duration_s, table, **common,
@@ -1182,6 +1679,7 @@ def build_plan(
             "ff_hf_cruise_kmhs": ff_hf_cruise_kmhs,
             "ff_hf_taper_kmhs": ff_hf_taper_kmhs,
             "preposition_enabled": False, "return_gap_enabled": False,
+            "_rows": _rows,
         }
         aux: dict[str, np.ndarray] = {}
         base = build_plan(ref_at, duration_s, table, **common_c, _aux_out=aux)
@@ -1201,16 +1699,17 @@ def build_plan(
                     tuple(aux[k] for k in ("lp_la", "lp_sa", "lp_lb", "lp_sb"))
                     if "lp_la" in aux else None
                 ),
-                creep_curve=creep,
+                creep_curve=creep, row0=row0,
             )
             if (switch_gap_rule or switch_gap_min_peak)
             else None
         )
         # 上乗せ後の 2 回目の確保は、列に上乗せが入っているので候補に重ねて上乗せしない
         ctx_c2 = replace(ctx_c, comp=False) if ctx_c is not None else None
+        dv_log: list | None = [] if _LOG_INCS else None
         add, dv_total, n_ev, trimmed0 = _gap_compensation(
             base, aux, ret_c, period_s, min_loss=switch_gap_min_loss, rule_ctx=ctx_c,
-            launch_prep=_gap_prep_of(base) if launch_gap_tight else None,
+            launch_prep=_gap_prep_of(base) if launch_gap_tight else None, dv_log=dv_log,
         )
         if n_ev > 0:
             comped = build_plan(
@@ -1252,6 +1751,10 @@ def build_plan(
             if plan2.return_gap is not None:
                 plan2.return_gap.comp_events = n_ev
                 plan2.return_gap.comp_dv_kmh = dv_total
+                if dv_log is not None:
+                    plan2.return_gap.__dict__.setdefault("_incs", []).extend(
+                        ("comp_dv_kmh", x) for x in dv_log
+                    )
                 plan2.return_gap.comp_new_trim_rows = new_rows
                 if ctx_c is not None:  # 段10-2': R の谷の上乗せの倍率 f
                     plan2.return_gap.n_valley_boost = len(ctx_c.comp_f_log)
@@ -1535,9 +2038,9 @@ def build_plan(
         # なので、bk に固定する行は要らない
         for start_s, length_s in launch_band.intervals:
             i0 = int(round(start_s / period_s))
-            i1 = min(i0 + int(round(length_s / period_s)), n)
-            for r in range(max(i0, 0), i1):
-                effort[r] = -float(launch_band.ff_at(r * period_s))
+            i1 = min(i0 + int(round(length_s / period_s)) - row0, n)  # row0 ＝ 区間の先頭の行
+            for r in range(max(i0 - row0, 0), i1):
+                effort[r] = -float(launch_band.ff_at((r + row0) * period_s))
                 flag[r] = FLAG_MEASURED
                 launch_prep[r] = True
                 launch_band_rows[r] = True
@@ -1626,7 +2129,7 @@ def build_plan(
                 alt_effort=None if _choose_alt is None else _choose_alt[0],
                 alt_flag=None if _choose_alt is None else _choose_alt[1],
                 lp_sides=lp_sides,
-                creep_curve=creep,
+                creep_curve=creep, row0=row0,
             )
         if switch_gap_min_loss:  # 段9-b: 損の合計が最小の組（要る加速度・惰行の加速度を渡す）
             gap_stats = ensure_return_gap(
@@ -2082,6 +2585,11 @@ def apply_launch_shift(
         best: tuple[float, int] | None = None
         base_viol = 0
         score0 = 0.0
+        cand_d: list[int] = []
+        pa_l: list[np.ndarray] = []
+        pb_l: list[np.ndarray] = []
+        sa_l: list[np.ndarray | None] = []
+        sb_l: list[np.ndarray | None] = []
         for d in range(LAUNCH_SHIFT_MAX_ROWS + 1):
             e_c = _shift_back(eff, a, b, d)[st:en]
             sa_c = None if sa is None else _shift_back(sa, a, b, d)[st:en]
@@ -2096,13 +2604,29 @@ def apply_launch_shift(
             elif viol > base_viol:
                 stats.n_rejected += 1
                 continue
-            worst = max(
-                _launch_dev_peak(
-                    table, ref[st:en], pa, pb, trv, accel_min_pct, brake_min_pct, dt, sa_c, sb_c,
-                    top, r_a - st, k_sc0 - st, k_end - st, creep, v0,
+            cand_d.append(d)
+            pa_l.append(pa)
+            pb_l.append(pb)
+            sa_l.append(sa_c)
+            sb_l.append(sb_c)
+        if _ROWWISE_SCORING:  # 比較用（段3 より前の候補ごとの採点）
+            worsts = [
+                max(
+                    _launch_dev_peak(
+                        table, ref[st:en], pa_l[ci], pb_l[ci], trv, accel_min_pct, brake_min_pct,
+                        dt, sa_l[ci], sb_l[ci], top, r_a - st, k_sc0 - st, k_end - st, creep, v0,
+                    )
+                    for trv in trs
                 )
-                for trv in trs
+                for ci in range(len(cand_d))
+            ]
+        else:
+            # 2026-12-01 段3: 候補 d × 遅れ 3 通りを縦に並べ、行ごとの積み上げを 1 回ずつ進める
+            worsts = _launch_dev_peaks_many(
+                table, ref[st:en], pa_l, pb_l, trs, accel_min_pct, brake_min_pct, dt, sa_l, sb_l,
+                top, r_a - st, k_sc0 - st, k_end - st, creep, v0,
             )
+        for d, worst in zip(cand_d, worsts, strict=True):
             if d == 0:
                 score0 = worst
             if best is None or worst < best[0] - 1e-9:
@@ -2177,6 +2701,62 @@ def _launch_dev_peak(
         )
         v = max(v + float(a[0]) * period_s, 0.0)
     return worst
+
+
+def _launch_dev_peaks_many(
+    table: ForwardTable,
+    ref: np.ndarray,
+    pa_list: Sequence[np.ndarray],
+    pb_list: Sequence[np.ndarray],
+    trs: Sequence[PedalTrack],
+    accel_min_pct: float,
+    brake_min_pct: float,
+    period_s: float,
+    side_a_list: Sequence[np.ndarray | None],
+    side_b_list: Sequence[np.ndarray | None],
+    top: float,
+    k_from: int,
+    k_sc0: int,
+    k_end: int,
+    creep: tuple[np.ndarray, np.ndarray] | None = None,
+    v0: float = 0.0,
+) -> list[float]:
+    """候補 d ごとの max_{trv in trs} `_launch_dev_peak(...)` を、候補 × 遅れを縦に並べて
+    1 回で求める
+    （2026-12-01 段3）。車速の積み上げは行 k → k+1 の順なので行は 1 つずつ進めるが、各行の表引きは
+    全候補ぶんを 1 回の `_accel_by_pos`（要素ごとの計算）で行う。値は候補ごとに呼んだ
+    `_launch_dev_peak` と == で同じ。"""
+    t_n = len(trs)
+    qa = np.stack(
+        [_shift_pos(pa, trv.accel_effect_lag_s / period_s) for pa in pa_list for trv in trs]
+    ).T.copy()
+    qb = np.stack(
+        [_shift_pos(pb, trv.brake_effect_lag_s / period_s) for pb in pb_list for trv in trs]
+    ).T.copy()
+    m_n = qa.shape[1]
+    has_side = side_a_list[0] is not None and side_b_list[0] is not None
+    if has_side:
+        sa_m = np.stack([sa for sa in side_a_list for _ in trs]).T
+        sb_m = np.stack([sb for sb in side_b_list for _ in trs]).T
+        l_a = np.ascontiguousarray(sa_m == SIDE_LAUNCH)
+        s_a = np.ascontiguousarray(sa_m == SIDE_STOP)
+        l_b = np.ascontiguousarray(sb_m == SIDE_LAUNCH)
+        s_b = np.ascontiguousarray(_is_stop_side(sb_m))
+    v = np.full(m_n, float(v0))
+    worst = np.zeros(m_n)
+    for k in range(k_from, k_end + 1):
+        if k >= k_sc0:
+            worst = np.maximum(worst, np.abs(v - float(ref[k])))
+        if has_side:
+            low = v < top
+            fl = (low & l_a[k], low & s_a[k], low & l_b[k], low & s_b[k])
+        else:
+            fl = (None, None, None, None)
+        a = _accel_by_pos(
+            table, v, qa[k], qb[k], accel_min_pct, brake_min_pct, *fl, creep,
+        )
+        v = np.maximum(v + np.asarray(a, dtype=float) * period_s, 0.0)
+    return [float(np.max(worst[ci * t_n : (ci + 1) * t_n])) for ci in range(len(pa_list))]
 
 
 @dataclass
@@ -2293,7 +2873,7 @@ def _stop_approach_keep(
             if stats is not None:
                 stats.rows += 1
                 # 深くした量: 計画のブレーキ（アクセル・惰行の行は 0）からの差（tail と同じ）
-                stats.deepen_sum_pct += new - plan_b
+                _acc(stats, "deepen_sum_pct", new - plan_b)
                 stats.deepen_max_pct = max(stats.deepen_max_pct, new - plan_b)
     return rows
 
@@ -2370,7 +2950,7 @@ def _stop_tail_ramp(
             rows[r] = True
             if stats is not None:
                 stats.rows += 1
-                stats.deepen_sum_pct += new - cur
+                _acc(stats, "deepen_sum_pct", new - cur)
                 stats.deepen_max_pct = max(stats.deepen_max_pct, new - cur)
     return rows
 
@@ -2474,6 +3054,7 @@ def _gap_compensation(
     min_loss: bool = False,
     rule_ctx: GapContext | None = None,
     launch_prep: np.ndarray | None = None,
+    dv_log: list | None = None,
 ) -> tuple[np.ndarray, float, int, np.ndarray]:
     """段7-c: ensure_return_gap が戻す側の最後を惰行に削る切り替えを拾い、上乗せする分を返す。
 
@@ -2515,11 +3096,12 @@ def _gap_compensation(
         pa, pb = track_pedal_position(
             after, period_s=period_s, track=rule_ctx.track,
             accel_min_pct=rule_ctx.accel_min_pct, brake_min_pct=rule_ctx.brake_min_pct,
+            idx0=rule_ctx.row0,
         )
         pred = predicted_accel(
             rule_ctx.table, rule_ctx.v, pa, pb, track=rule_ctx.track,
             accel_min_pct=rule_ctx.accel_min_pct, brake_min_pct=rule_ctx.brake_min_pct,
-            period_s=period_s, **rule_ctx.side_kw(),
+            period_s=period_s, idx0=rule_ctx.row0, **rule_ctx.side_kw(),
         )
     trimmed = (before != 0.0) & (after == 0.0)
     add = np.zeros(n)
@@ -2582,6 +3164,8 @@ def _gap_compensation(
             dv = float(np.sum(base.need_accel_kmhs[s:e] - coast)) * period_s
         add[k:s] += gain * dv / ((s - k) * period_s)
         dv_total += abs(dv)
+        if dv_log is not None:  # 2026-12-01 段4: 区間をつなぐとき足し算を同じ順に作り直す記録
+            dv_log.append(abs(dv))
         n_ev += 1
     return add, dv_total, n_ev, trimmed
 
@@ -2691,13 +3275,16 @@ def _valley_boost_gain_robust(
         for dr in (-PEAK_ROBUST_LAG_ROWS, 0, PEAK_ROBUST_LAG_ROWS)
     ]
 
-    def score(f: float) -> float:
+    def pb_of(f: float) -> np.ndarray:
         e = e0.copy()
         u, _ = ctx.table.invert(v_loc[ks:ss], need_loc[ks:ss] + f * add0)
         u = np.asarray(u, dtype=float)
         e[ks:ss] = np.where(u < 0.0, -(ctx.brake_min_pct - u), e[ks:ss])
         np.clip(e, -EFFORT_LIMIT_PCT, EFFORT_LIMIT_PCT, out=e)
-        pb = _track_one(e, False, ctx, period_s)
+        return _track_one(e, False, ctx, period_s)
+
+    def score(f: float) -> float:
+        pb = pb_of(f)
         worst = 0.0
         for trv in trs:
             pred = predicted_accel(
@@ -2708,9 +3295,34 @@ def _valley_boost_gain_robust(
             worst = max(worst, float(np.max(np.abs(c))))
         return worst
 
+    def scores(fs: Sequence[float]) -> list[float]:
+        """f を縦に並べて 1 回で採点する（2026-12-01 段3。f ごとの score と == で同じ）。"""
+        # 逆引き（要素ごとの計算）も f を縦に並べて 1 回で行う。e の作り方・位置の追跡は f ごと
+        f_col = np.asarray(fs, dtype=float)[:, None]
+        u_all, _ = ctx.table.invert(
+            np.broadcast_to(v_loc[ks:ss], (len(fs), ss - ks)), need_loc[ks:ss] + f_col * add0
+        )
+        u_all = np.asarray(u_all, dtype=float)
+        rows = []
+        for ri in range(len(fs)):
+            e = e0.copy()
+            e[ks:ss] = np.where(u_all[ri] < 0.0, -(ctx.brake_min_pct - u_all[ri]), e[ks:ss])
+            np.clip(e, -EFFORT_LIMIT_PCT, EFFORT_LIMIT_PCT, out=e)
+            rows.append(_track_one(e, False, ctx, period_s))
+        pb_all = np.stack(rows)
+        worst = np.zeros(len(fs))
+        for trv in trs:
+            pred = predicted_accel_rows(
+                ctx.table, v_loc, pa, pb_all, track=trv, accel_min_pct=ctx.accel_min_pct,
+                brake_min_pct=ctx.brake_min_pct, period_s=period_s, **ctx.side_kw(st, en),
+            )
+            c = np.cumsum((pred[:, w0 - st :] - acc_loc[w0 - st :]) * period_s, axis=1)
+            worst = np.maximum(worst, np.max(np.abs(c), axis=1))
+        return [float(x) for x in worst]
+
     grid = np.arange(0.0, VALLEY_BOOST_F_MAX + 1e-9, VALLEY_ROBUST_GRID_F)
     grid = np.minimum(grid, VALLEY_BOOST_F_MAX)
-    gs = [score(float(f)) for f in grid]
+    gs = [score(float(f)) for f in grid] if _ROWWISE_SCORING else scores([float(f) for f in grid])
     j = int(np.argmin(gs))  # 同点は先（小さい f）
     best_f, best_s = float(grid[j]), gs[j]
     lo = float(grid[max(j - 1, 0)])
@@ -2807,6 +3419,32 @@ def switch_lead_extra(
 
 
 def _solve_sides(
+    table: ForwardTable,
+    v: np.ndarray,
+    need: np.ndarray,
+    launch: np.ndarray,
+    stop: np.ndarray,
+    coast: np.ndarray,
+    u: np.ndarray,
+    kind: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`_solve_sides_impl` の入口（2026-12-01 段1）。build_plan の中で入力が同じなら前の結果
+    （コピー）を使い回す。"""
+    if _PLAN_DEPTH == 0:
+        return _solve_sides_impl(table, v, need, launch, stop, coast, u, kind)
+    key = (
+        id(table), _memo_arr(v), _memo_arr(need), _memo_arr(launch), _memo_arr(stop),
+        _memo_arr(coast), _memo_arr(u), _memo_arr(kind),
+    )
+    hit = _memo_get("solve_sides", key)
+    if hit is not None:
+        return tuple(x.copy() for x in hit[0])  # type: ignore[return-value]
+    out = _solve_sides_impl(table, v, need, launch, stop, coast, u, kind)
+    _PLAN_MEMO[("solve_sides", key)] = (tuple(np.array(x, copy=True) for x in out), table)
+    return out
+
+
+def _solve_sides_impl(
     table: ForwardTable,
     v: np.ndarray,
     need: np.ndarray,
@@ -3356,13 +3994,13 @@ def ensure_return_gap(
                         effort[last - c + 1 : last + 1] = 0.0
                         flag[last - c + 1 : last + 1] = FLAG_COAST
                         stats.n_cut += 1
-                        stats.cut_s += c * period_s
+                        _acc(stats, "cut_s", c * period_s)
                         last -= c
                     if d > 0:
                         effort[i : i + d] = 0.0
                         flag[i : i + d] = FLAG_COAST
                         stats.n_delayed += 1
-                        stats.delayed_s += d * period_s
+                        _acc(stats, "delayed_s", d * period_s)
                         i += d
                     last = i
                     i += 1
@@ -3379,7 +4017,7 @@ def ensure_return_gap(
                     effort[last - cut + 1 : last + 1] = 0.0
                     flag[last - cut + 1 : last + 1] = FLAG_COAST
                     stats.n_cut += 1
-                    stats.cut_s += cut * period_s
+                    _acc(stats, "cut_s", cut * period_s)
                     last -= cut
                 else:
                     k = i  # 次のペダルの最初の行から 0 にして遅らせる
@@ -3394,7 +4032,7 @@ def ensure_return_gap(
                         k += 1
                         d += 1
                     stats.n_delayed += 1
-                    stats.delayed_s += d * period_s
+                    _acc(stats, "delayed_s", d * period_s)
                     i = k  # 0 にした行の後から数え直す（連なりが尽きたら次の連なりが相手になる）
                     continue
         last = i
@@ -3558,22 +4196,49 @@ def _rule_peak(
                 brake_effect_lag_s=max(ctx.track.brake_effect_lag_s + dr * period_s, 0.0),
             )
             kws.append(dict(kw, track=trv))
-        for s, b in cands:
-            e = e_full.copy()
-            e[s - st : last + 1 - st] = 0.0
-            z = min(max(b, i), j)
-            if z > i:
-                e[i - st : z - st] = 0.0
-            pa = _track_from(base_a, e, True, ctx, period_s)
-            pb = _track_from(base_b, e, False, ctx, period_s) if z > i else base_b.pos
-            w0 = max(min(s, big_r0) - 1, r0)
-            score = 0.0
+        if _ROWWISE_SCORING:  # 比較用（段3 より前の候補ごとの採点）
+            for s, b in cands:
+                e = e_full.copy()
+                e[s - st : last + 1 - st] = 0.0
+                z = min(max(b, i), j)
+                if z > i:
+                    e[i - st : z - st] = 0.0
+                pa = _track_from(base_a, e, True, ctx, period_s)
+                pb = _track_from(base_b, e, False, ctx, period_s) if z > i else base_b.pos
+                w0 = max(min(s, big_r0) - 1, r0)
+                score = 0.0
+                for kwv in kws:
+                    pr = predicted_accel(ctx.table, v_loc, pa, pb, **kwv) - acc_loc
+                    c = np.cumsum(pr[w0 - st : r1 - st + 1] * period_s)
+                    score = max(score, float(np.max(np.abs(c))))
+                if best is None or score <= best[0] + 1e-9:
+                    best = (score, s, b)
+        else:
+            pa_rows: list[np.ndarray] = []
+            pb_rows: list[np.ndarray] = []
+            w0s: list[int] = []
+            for s, b in cands:
+                e = e_full.copy()
+                e[s - st : last + 1 - st] = 0.0
+                z = min(max(b, i), j)
+                if z > i:
+                    e[i - st : z - st] = 0.0
+                pa_rows.append(_track_from(base_a, e, True, ctx, period_s))
+                pb_rows.append(
+                    _track_from(base_b, e, False, ctx, period_s) if z > i else base_b.pos
+                )
+                w0s.append(max(min(s, big_r0) - 1, r0))
+            # 2026-12-01 段3: 候補 × 行の 2 次元で表を 1 回だけ引く（候補ごとの値と == で同じ）
+            pa_all, pb_all = np.stack(pa_rows), np.stack(pb_rows)
+            scores = [0.0] * len(cands)
             for kwv in kws:
-                pr = predicted_accel(ctx.table, v_loc, pa, pb, **kwv) - acc_loc
-                c = np.cumsum(pr[w0 - st : r1 - st + 1] * period_s)
-                score = max(score, float(np.max(np.abs(c))))
-            if best is None or score <= best[0] + 1e-9:
-                best = (score, s, b)
+                pr_all = predicted_accel_rows(ctx.table, v_loc, pa_all, pb_all, **kwv) - acc_loc
+                for ci, w0 in enumerate(w0s):
+                    c = np.cumsum(pr_all[ci, w0 - st : r1 - st + 1] * period_s)
+                    scores[ci] = max(scores[ci], float(np.max(np.abs(c))))
+            for (s, b), score in zip(cands, scores, strict=True):
+                if best is None or score <= best[0] + 1e-9:
+                    best = (score, s, b)
     for s, b in [] if ctx.peak_robust else cands:  # 段12 の採点は上で済み
         e = e_full.copy()
         e[s - st : last + 1 - st] = 0.0
@@ -3596,14 +4261,14 @@ def _rule_peak(
         effort[s : last + 1] = 0.0
         flag[s : last + 1] = FLAG_COAST
         stats.n_cut += 1
-        stats.cut_s += (last + 1 - s) * period_s
+        _acc(stats, "cut_s", (last + 1 - s) * period_s)
         stats.rule_peak_spans.append((s, last + 1))
     z = min(max(b, i), j)
     if z > i:
         effort[i:z] = 0.0
         flag[i:z] = FLAG_COAST
         stats.n_delayed += 1
-        stats.delayed_s += (z - i) * period_s
+        _acc(stats, "delayed_s", (z - i) * period_s)
     stats.n_rule_peak += 1
     stats.rule_switches.append(("peak", a, last, i, j, min(s, last + 1), z))
     if z >= j:  # ブレーキの連なりが全部消えた
@@ -3649,7 +4314,7 @@ def _rule_valley(
                 effort[last - c + 1 : last + 1] = 0.0
                 flag[last - c + 1 : last + 1] = FLAG_COAST
                 stats.n_cut += 1
-                stats.cut_s += c * period_s
+                _acc(stats, "cut_s", c * period_s)
                 stats.n_rule_valley += 1
                 stats.rule_valley_spans.append((last - c + 1, last + 1))
             return i, i + 1
@@ -4056,7 +4721,7 @@ def count_gap_violations_by_position(
     次のペダルが早くてもよいとして数える。"""
     pa, pb = track_pedal_position(
         effort, period_s=period_s, track=ctx.track,
-        accel_min_pct=ctx.accel_min_pct, brake_min_pct=ctx.brake_min_pct,
+        accel_min_pct=ctx.accel_min_pct, brake_min_pct=ctx.brake_min_pct, idx0=ctx.row0,
     )
     count = 0
     last = -1
@@ -4132,6 +4797,44 @@ def _resolve_releases(
     stop_side: np.ndarray | None = None,
     release_anchor: str = "body",
 ) -> np.ndarray:
+    """`_resolve_releases_impl` の入口（2026-12-01 段1）。build_plan の中で入力が同じなら前の結果
+    （書き換えた後の effort と changed）を使い回す。外から直接呼ばれたときは今までと同じ。"""
+    if _PLAN_DEPTH == 0:
+        return _resolve_releases_impl(
+            effort, redo, u_b0, v, need_b, table, brake_deadband_pct, accel_deadband_pct,
+            period_s, window_s, stop_side, release_anchor,
+        )
+    key = (
+        _memo_arr(effort), _memo_arr(redo), _memo_arr(u_b0), _memo_arr(v), _memo_arr(need_b),
+        id(table), float(brake_deadband_pct), float(accel_deadband_pct), float(period_s),
+        float(window_s), None if stop_side is None else _memo_arr(stop_side), release_anchor,
+    )
+    hit = _memo_get("releases", key)
+    if hit is not None:
+        effort[:] = hit[0]
+        return hit[1].copy()
+    changed = _resolve_releases_impl(
+        effort, redo, u_b0, v, need_b, table, brake_deadband_pct, accel_deadband_pct,
+        period_s, window_s, stop_side, release_anchor,
+    )
+    _PLAN_MEMO[("releases", key)] = (effort.copy(), changed.copy(), table)
+    return changed
+
+
+def _resolve_releases_impl(
+    effort: np.ndarray,
+    redo: np.ndarray,
+    u_b0: np.ndarray,
+    v: np.ndarray,
+    need_b: np.ndarray,
+    table: ForwardTable,
+    brake_deadband_pct: float,
+    accel_deadband_pct: float,
+    period_s: float,
+    window_s: float = RELEASE_WINDOW_S,
+    stop_side: np.ndarray | None = None,
+    release_anchor: str = "body",
+) -> np.ndarray:
     """戻しの表があるとき、redo の時刻のブレーキを時刻順に解き直して effort を書き換える
     （2026-10-14 段2o-5。手順はモジュールの docstring）。u_b0 は戻し量 0 で解いた u。
     stop_side（2026-10-20 段4-3）: True の時刻は停止側の表（と停止側の戻しの層）で引く。
@@ -4162,6 +4865,70 @@ def _resolve_releases(
 
 
 def _resolve_accel_releases(
+    effort: np.ndarray,
+    redo: np.ndarray,
+    u_a0: np.ndarray,
+    v: np.ndarray,
+    need_a: np.ndarray,
+    table: ForwardTable,
+    brake_deadband_pct: float,
+    accel_deadband_pct: float,
+    period_s: float,
+    window_s: float = RELEASE_WINDOW_S,
+    in_range_only: bool = False,
+) -> None:
+    """`_resolve_accel_releases_impl` の入口（2026-12-01 段1）。build_plan の中で入力が同じなら
+    前の結果（書き換えた後の effort）を使い回す。外から直接呼ばれたときは今までと同じ。"""
+    if _PLAN_DEPTH == 0:
+        _resolve_accel_releases_impl(
+            effort, redo, u_a0, v, need_a, table, brake_deadband_pct, accel_deadband_pct,
+            period_s, window_s, in_range_only,
+        )
+        return
+    key = (
+        _memo_arr(effort), _memo_arr(redo), _memo_arr(u_a0), _memo_arr(v), _memo_arr(need_a),
+        id(table), float(brake_deadband_pct), float(accel_deadband_pct), float(period_s),
+        float(window_s), bool(in_range_only),
+    )
+    hit = _memo_get("accel_releases", key)
+    if hit is not None:
+        effort[:] = hit[0]
+        return
+    _resolve_accel_releases_impl(
+        effort, redo, u_a0, v, need_a, table, brake_deadband_pct, accel_deadband_pct,
+        period_s, window_s, in_range_only,
+    )
+    _PLAN_MEMO[("accel_releases", key)] = (effort.copy(), table)  # table は id 再利用の防止
+
+
+def _resolve_accel_releases_impl(
+    effort: np.ndarray,
+    redo: np.ndarray,
+    u_a0: np.ndarray,
+    v: np.ndarray,
+    need_a: np.ndarray,
+    table: ForwardTable,
+    brake_deadband_pct: float,
+    accel_deadband_pct: float,
+    period_s: float,
+    window_s: float = RELEASE_WINDOW_S,
+    in_range_only: bool = False,
+) -> None:
+    """アクセルの戻し・踏み増しの解き直し（2026-12-01 段2）。表の準備をまとめた速い経路
+    （`_resolve_accel_releases_fast`）が使えるときはそれで、
+    使えないとき（条件は fast の docstring）は
+    行ごとに `table.accel` を呼ぶ今までの経路（`_resolve_accel_releases_rowwise`）で解く。
+    どちらも結果（effort）は == で同じ。"""
+    args = (
+        effort, redo, u_a0, v, need_a, table, brake_deadband_pct, accel_deadband_pct,
+        period_s, window_s, in_range_only,
+    )
+    if _resolve_accel_releases_fast(*args):
+        return
+    _resolve_accel_releases_rowwise(*args)
+
+
+def _resolve_accel_releases_rowwise(
     effort: np.ndarray,
     redo: np.ndarray,
     u_a0: np.ndarray,
@@ -4261,6 +5028,221 @@ def _resolve_accel_releases(
         u_new = max(u_new, 0.0)
         u[i] = u_new
         effort[i] = accel_deadband_pct + u_new
+
+
+def _accel_fast_tables(table: ForwardTable, rel_on: bool, push_on: bool):
+    """`_resolve_accel_releases_fast` の表の準備。使えない表なら None。
+    戻り値 ＝ (S, ra, rp, vals_r, top_r, vals_p, top_p, gpos, vfull)。
+    S ＝ 層を重ねた (層, 行, 列) 配列（0 ＝ 本体、1..ra ＝ 戻しの層、ra+1.. ＝ 踏み増しの層）、
+    vfull ＝ u の格子点 gpos（> 0 の点）で各層を引いた (層, 行, 点) 配列の「行の上の補間の前」
+    （grid_accel の a_lo・a_hi と同じ式）。"""
+    rep = np.asarray(table.speed_rep, dtype=float)
+    ug = np.asarray(table.u_grid, dtype=float)
+    if len(rep) < 2 or len(ug) < 2:
+        return None
+    if not (np.all(np.diff(rep) > 0.0) and np.all(np.diff(ug) > 0.0)):
+        return None
+    if not (np.isfinite(rep).all() and np.isfinite(ug).all()):
+        return None
+    layers = [np.asarray(table.accel_grid, dtype=float)]
+    ra = rp = 0
+    vals_r = vals_p = None
+    top_r = top_p = 0.0
+    for on, grid, acc, key in (
+        (rel_on, table.accel_release_grid, table.accel_release_accel, "accel_release_max_pct"),
+        (push_on, table.accel_push_grid, table.accel_push_accel, "accel_push_max_pct"),
+    ):
+        if not on:
+            continue
+        g = np.asarray(grid, dtype=float)
+        vals = np.concatenate([[0.0], g])
+        lay = [np.asarray(x, dtype=float) for x in acc]
+        if len(g) == 0 or len(lay) != len(g) or not np.all(np.diff(vals) > 0.0):
+            return None
+        if not np.isfinite(vals).all():
+            return None
+        top = float(vals[-1])
+        cap = table.meta.get(key)
+        if cap is not None and np.isfinite(cap):
+            top = min(top, float(cap))
+        if key == "accel_release_max_pct":
+            ra, vals_r, top_r = len(lay), vals, top
+        else:
+            rp, vals_p, top_p = len(lay), vals, top
+        layers.extend(lay)
+    s = np.stack(layers)
+    if s.ndim != 3 or s.shape[1] != len(rep) or s.shape[2] != len(ug):
+        return None
+    if not np.isfinite(s).all():
+        return None
+    gpos = ug[ug > 0.0]
+    k = len(ug)
+    j0 = _clip(np.searchsorted(ug, gpos, side="right") - 1, 0, k - 2)
+    j1 = j0 + 1
+    wu = _clip((gpos - ug[j0]) / (ug[j1] - ug[j0]), 0.0, 1.0)
+    vfull = s[:, :, j0] * (1.0 - wu) + s[:, :, j1] * wu  # (層, 行, 点)
+    return s, ra, rp, vals_r, top_r, vals_p, top_p, gpos, vfull
+
+
+def _resolve_accel_releases_fast(
+    effort: np.ndarray,
+    redo: np.ndarray,
+    u_a0: np.ndarray,
+    v: np.ndarray,
+    need_a: np.ndarray,
+    table: ForwardTable,
+    brake_deadband_pct: float,
+    accel_deadband_pct: float,
+    period_s: float,
+    window_s: float = RELEASE_WINDOW_S,
+    in_range_only: bool = False,
+) -> bool:
+    """`_resolve_accel_releases_rowwise` と同じ解き直しを、表の準備をまとめて行う
+    （2026-12-01 段2）。
+    effort は == で同じになる。解いたら True、使えない条件なら何も書き換えずに False を返す
+    （呼び出し側が今の行ごとの経路へ落とす）。
+
+    行ごとの `table.accel(v_i, pts, …)` は、小さな numpy の呼び出しの固定費が大半だった。前の行に
+    依らない部分を先にまとめる:
+      - 各行の車速方向の行の番号・重み（`_row_weights` と同じ式を redo の全行で 1 回）
+      - u の格子点（> 0）での各層の表の値（u 方向の補間は格子点で決まる。`_accel_fast_tables`）
+    行ごとのループでは、前の行に依る部分（mx・mn・top・折れ点・戻し量の重み・足し算・最初の
+    f ≥ 0 と補間）だけを計算する。`_blend` は節ごとに h ＝ where(k==j, 1−w, 0) + where(k+1==j, w, 0)
+    を全点に足すが、h が 0 の点へ足すのは 0 を足すだけ（表が有限なら値は変わらない）なので、
+    k・k+1 の 2 節だけを足す（順は j の昇順 ＝ k, k+1 で今と同じ）。
+    taper・breakaway は launch/stop を渡さないので効かない（呼ばない経路）。
+    今の経路へ落とす条件: 表の車速の行・u の格子が 2 点未満か昇順でない、戻し／踏み増しの層の数と
+    格子が合わない、表に非有限値がある、redo の行の v・u_a0・need_a・effort が非有限。
+    戻しの表も踏み増しの表も無いときは、今の経路でも何も書き換えないのでそのまま True。
+    """
+    rel_on = table.accel_release_grid is not None and table.accel_release_accel is not None
+    push_on = table.accel_push_grid is not None and table.accel_push_accel is not None
+    rel_cap = peak_cap = None
+    if in_range_only and rel_on:
+        rel_cap = table.meta.get("accel_release_max_pct")
+        peak_cap = table.meta.get("accel_release_peak_max_pct")
+        if rel_cap is None or peak_cap is None or not (
+            np.isfinite(rel_cap) and np.isfinite(peak_cap)
+        ):
+            raise ValueError(
+                "accel_release_in_range_only が true ですが、表の meta に"
+                " accel_release_max_pct / accel_release_peak_max_pct がありません"
+                "（`python -m src.robot.core.fwd_final add-release-peak` で付けてください）"
+            )
+        rel_cap, peak_cap = float(rel_cap), float(peak_cap)
+    if not (rel_on or push_on):
+        return True
+    ri = np.flatnonzero(redo)
+    if len(ri) == 0:
+        return True
+    if not (
+        np.isfinite(effort).all()
+        and np.isfinite(v[ri]).all()
+        and np.isfinite(u_a0[ri]).all()
+        and np.isfinite(need_a[ri]).all()
+    ):
+        return False
+    prep = _accel_fast_tables(table, rel_on, push_on)
+    if prep is None:
+        return False
+    s_all, ra, rp, vals_r, top_r, vals_p, top_p, gpos, vfull = prep
+    rep = np.asarray(table.speed_rep, dtype=float)
+    ug = np.asarray(table.u_grid, dtype=float)
+    k_u = len(ug)
+    n_layers = s_all.shape[0]
+    # 車速方向の行の番号・重み（redo の全行。_row_weights と同じ式）
+    i0_all, _, w_all = _row_weights(rep, np.asarray(v[ri], dtype=float))
+    i0_l, w_l = i0_all.tolist(), w_all.tolist()
+    need_l = np.asarray(need_a[ri], dtype=float).tolist()
+    u0_l = np.asarray(u_a0[ri], dtype=float).tolist()
+    push_idx = np.array([0] + list(range(ra + 1, ra + 1 + rp)), dtype=int)
+    gpos_l = gpos.tolist()
+    n_g = len(gpos)
+
+    w = max(int(round(window_s / period_s)), 1)
+    u = np.where(
+        effort < -brake_deadband_pct,
+        effort + brake_deadband_pct,
+        np.where(effort > accel_deadband_pct, effort - accel_deadband_pct, 0.0),
+    )
+    # 2026-12-01 段3: 窓の最大・最小は Python の float で（有限な値の max・min は numpy と同じ値）
+    ul = u.tolist()
+    for n_i, i in enumerate(ri.tolist()):
+        if i > 0:
+            win = ul[max(i - w, 0) : i]
+            mx = max(win)
+            mn = min([x if x > 0.0 else 0.0 for x in win])  # np.maximum(win, 0).min() と同じ
+        else:
+            mx = mn = 0.0
+        u0 = u0_l[n_i]
+        do_rel = rel_on and mx > 0.0 and u0 < mx
+        if do_rel and peak_cap is not None and mx > peak_cap:
+            do_rel = False
+        do_push = push_on and i > 0 and u0 > mn + 1e-9
+        if not (do_rel or do_push):
+            continue
+        top = max(mx if do_rel else 0.0, u0 if do_push else 0.0)
+        if top <= 0.0:
+            continue
+        kinks = [0.0, top]
+        use_rel = rel_on and not (peak_cap is not None and mx > peak_cap)
+        if use_rel and 0.0 < mx < top:
+            kinks.append(mx)
+        if push_on and 0.0 < mn < top:
+            kinks.append(mn)
+        m = bisect_left(gpos_l, top)
+        pts = np.array(sorted(set(kinks + gpos_l[:m])))  # np.unique(concatenate) と同じ値・順
+        n = len(pts)
+        ia, wa = i0_l[n_i], w_l[n_i]
+        # 各層の各点の値 a[層, 点]。格子点は準備済みの値を車速方向に補間、
+        # 折れ点（格子点でない）は計算
+        gi = np.minimum(np.searchsorted(gpos, pts), n_g - 1) if n_g else np.zeros(n, dtype=int)
+        isg = (gpos[gi] == pts) if n_g else np.zeros(n, dtype=bool)
+        a = np.empty((n_layers, n))
+        ig = np.flatnonzero(isg)
+        if len(ig):
+            gc = gi[ig]
+            a[:, ig] = vfull[:, ia, gc] * (1.0 - wa) + vfull[:, ia + 1, gc] * wa
+        ik = np.flatnonzero(~isg)
+        if len(ik):
+            q = pts[ik]
+            j0 = _clip(np.searchsorted(ug, q, side="right") - 1, 0, k_u - 2)
+            j1 = j0 + 1
+            wu = _clip((q - ug[j0]) / (ug[j1] - ug[j0]), 0.0, 1.0)
+            a_lo = s_all[:, ia, j0] * (1.0 - wu) + s_all[:, ia, j1] * wu
+            a_hi = s_all[:, ia + 1, j0] * (1.0 - wu) + s_all[:, ia + 1, j1] * wu
+            a[:, ik] = a_lo * (1.0 - wa) + a_hi * wa
+        cols = np.arange(n)
+        out_a = None
+        if use_rel:
+            r = np.maximum(mx - pts, 0.0)
+            if rel_cap is not None:
+                r = np.where(r > rel_cap, 0.0, r)
+            r = _clip(r, 0.0, top_r)
+            k, wt = _release_weights(vals_r, r)
+            out_a = 0.0 + (1.0 - wt) * a[k, cols]
+            out_a = out_a + wt * a[k + 1, cols]
+        if push_on:
+            p = _clip(np.maximum(pts - mn, 0.0), 0.0, top_p)
+            k, wt = _release_weights(vals_p, p)
+            out_p = 0.0 + (1.0 - wt) * a[push_idx[k], cols]
+            out_p = out_p + wt * a[push_idx[k + 1], cols]
+            out_a = out_p if out_a is None else out_a + out_p - a[0]
+        res = a[0] if out_a is None else np.where(pts > 0.0, out_a, a[0])
+        f = res - need_l[n_i]
+        hit = np.flatnonzero(f >= 0.0)
+        if len(hit) == 0:
+            continue
+        j = int(hit[0])
+        if j == 0:
+            continue
+        f0, f1 = f[j - 1], f[j]
+        frac = 0.0 if f1 == f0 else float(np.clip(-f0 / (f1 - f0), 0.0, 1.0))
+        u_new = float(pts[j - 1] + frac * (pts[j] - pts[j - 1]))
+        u_new = max(u_new, 0.0)
+        ul[i] = u_new
+        effort[i] = accel_deadband_pct + u_new
+    return True
 
 
 def _release_amount_in_range(amount: np.ndarray, cap: float | None) -> np.ndarray:
