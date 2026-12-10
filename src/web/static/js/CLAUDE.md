@@ -7,3 +7,5 @@
   - シーケンスで図が縮む／形が変わる不具合を 3 回直している（2026-11-20）。枠3に何か足すときは、走行モード・シーケンス・スケジュールの 3 つで画面を撮って見比べてから終える
 - 枠4（情報の行）の左の箱の「基準 / 偏差」の行は `showDevLine` で出す（走行モード・シーケンス・スケジュールで出す。学習運転は出さない）。基準の線は `showRefLine`。シーケンスのモードの段は基準・偏差の値、スケジュールの段・開始前は「基準 — / 偏差 —」（ユーザー決定 2026-11-26）
 - WebSocket（`src/web/ws.py`）は値が変わらない間は送らない。グラフの線を受信した点だけで描くと途切れるので、点が来ない間は直前の値のまま描く（`auto-drive.js` の `trace`）
+- **画面の js を直したら `node scripts/build_frontend.js` を実行して `src/web/static/dist/` も更新する**。ブラウザは `dist/`（事前変換済み）を読む（`js/` を直しただけでは画面に出ない）。`tests/unit/test_frontend_build.py` が `--check` で古さを見張る
+- 新しい js を足すときは `index.html` に `<script src="/static/dist/js/…"></script>` と書いて build を回す（build は index.html のこの script 群から変換元 `js/…` を決める）

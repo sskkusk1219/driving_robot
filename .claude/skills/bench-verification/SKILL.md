@@ -63,6 +63,7 @@ FastAPI アプリ（WebUI）を安全に起動して動作確認するスキル�
      .venv/bin/uvicorn src.web.app:app --host 0.0.0.0 --port 8081
    ```
    （DB なし・車両は既定のままなら環境変数なしでよい）
+   （画面の js を直した後は先に `node scripts/build_frontend.js` で `src/web/static/dist/` を更新する。ブラウザは dist を読む。`launchers/run_webui.sh` は起動時に自動で実行する）
 3. **疎通確認**: `curl -s http://localhost:8081/api/v1/drive/status`
    （`/` は 307 → `/static/index.html`）
 4. **変更系の API（GET 以外）は「操作」のウィンドウからしか通らない**（2026-11-22 操作権。`src/web/control.py`）。
