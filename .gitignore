@@ -5,6 +5,7 @@ __pycache__/
 *.pyd
 *.egg-info/
 dist/
+!src/web/static/dist/
 build/
 *.egg
 
