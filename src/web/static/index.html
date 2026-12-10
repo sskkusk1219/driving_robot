@@ -59,37 +59,34 @@
       to   { opacity: 1; transform: translateX(0); }
     }
   </style>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
-  <!-- React 18 + ReactDOM + Babel -->
-  <script src="https://unpkg.com/react@18.3.1/umd/react.development.js" crossorigin></script>
-  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" crossorigin></script>
-  <script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" crossorigin></script>
+  <link href="/static/vendor/fonts/noto-sans-jp.css" rel="stylesheet">
+  <!-- React 18 + ReactDOM（JSX は node scripts/build_frontend.js で dist/ に事前変換済み） -->
+  <script src="/static/vendor/react.development.js"></script>
+  <script src="/static/vendor/react-dom.development.js"></script>
 </head>
 <body>
   <div id="root"></div>
   <div id="toast-container"></div>
 
   <!-- UI primitives (sketch.jsx ベース) -->
-  <script type="text/babel" src="/static/js/sketch.js"></script>
+  <script src="/static/dist/js/sketch.js"></script>
   <!-- ジョブの共通部品（API エラー文・終了コード・段階表示） -->
-  <script type="text/babel" src="/static/js/job-utils.js"></script>
+  <script src="/static/dist/js/job-utils.js"></script>
   <!-- Calibration/Manual jog components -->
-  <script type="text/babel" src="/static/js/calib-components.js"></script>
+  <script src="/static/dist/js/calib-components.js"></script>
   <!-- Screens -->
-  <script type="text/babel" src="/static/js/screens/system-states.js"></script>
-  <script type="text/babel" src="/static/js/screens/init.js"></script>
-  <script type="text/babel" src="/static/js/screens/profiles.js"></script>
-  <script type="text/babel" src="/static/js/screens/calibration.js"></script>
-  <script type="text/babel" src="/static/js/screens/modes.js"></script>
-  <script type="text/babel" src="/static/js/screens/auto-drive.js"></script>
-  <script type="text/babel" src="/static/js/screens/manual.js"></script>
-  <script type="text/babel" src="/static/js/screens/learning.js"></script>
-  <script type="text/babel" src="/static/js/screens/logs.js"></script>
-  <script type="text/babel" src="/static/js/screens/errors.js"></script>
-  <script type="text/babel" src="/static/js/screens/schedule-sequence.js"></script>
+  <script src="/static/dist/js/screens/system-states.js"></script>
+  <script src="/static/dist/js/screens/init.js"></script>
+  <script src="/static/dist/js/screens/profiles.js"></script>
+  <script src="/static/dist/js/screens/calibration.js"></script>
+  <script src="/static/dist/js/screens/modes.js"></script>
+  <script src="/static/dist/js/screens/auto-drive.js"></script>
+  <script src="/static/dist/js/screens/manual.js"></script>
+  <script src="/static/dist/js/screens/learning.js"></script>
+  <script src="/static/dist/js/screens/logs.js"></script>
+  <script src="/static/dist/js/screens/errors.js"></script>
+  <script src="/static/dist/js/screens/schedule-sequence.js"></script>
   <!-- Main app -->
-  <script type="text/babel" src="/static/js/app.js"></script>
+  <script src="/static/dist/js/app.js"></script>
 </body>
 </html>
