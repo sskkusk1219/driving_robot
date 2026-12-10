@@ -17,6 +17,7 @@ src/robot/README.md の「差し替え点」の表と同じ（増やしたらそ
 | 11 | build_hardware（core.hardware・core.main・quiet_connect の各モジュール属性）を包む（**スタブのときだけ**） | スタブ車両を実車の走行前と同じ「停止・P」から始める（core は D でクリープ 5 km/h から始め、走行前チェックの停止確認はブレーキを踏む前提。チェックがハードを動かさない決定 2026-11-19 の後は車速確認が通らない） |
 | 8 | button_steps.press_button を包む（最も外側）・ensure_buttons_connected → ボタンなしのとき何もしない | `buttons.installed: false`（SG90 を外している。ユーザー決定 2026-11-16 D-15c）: PCA9685 に繋がず・サーボを動かさず、押したことにしてログに残すだけ（押す秒数・押した後の待ちは同じだけ待つ） |
 | 12 | `_ModeRun.drive_axis`（mode_drive）・`PatternLoop._drive_or_sense`（pattern_loop）・`_ExciteRun._drive_axis`（excite）を包む | B-2: stop・SIGINT の cancel が Modbus 要求の最中に届き ModbusIOException になっても、cancel 中なら CancelledError に戻して停止の流れに入れる（誤った「通信失敗」ERROR を出さない） |
+| 13 | `ActuatorDriver.enable_modbus_control` を包む（`install_pmsl_retry`） | 長く通信しなかった後の最初の Modbus 操作権（PMSL）が応答遅れで失敗する件: ModbusIOException なら 0.3 s 待ち・入力バッファを捨てて最大 3 回やり直す |
 """
 
 from __future__ import annotations
@@ -24,11 +25,14 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import logging
 import math
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+from pymodbus.exceptions import ModbusIOException
 
 from src.robot import emergency_stop, events, quiet_connect
 from src.robot.core import button_steps as core_button_steps
@@ -254,6 +258,51 @@ def install_cancel_guard() -> None:
     wrap(core_excite._ExciteRun, "_drive_axis")  # noqa: SLF001
 
 
+#: PMSL（Modbus 操作権）の追加やり直し回数・待ち秒。実機 12-08 で応答が 0.208 s 後に届いた
+#: （core の timeout 0.05 s × 4 試行 = 0.2 s で諦めた 8 ms 後）。0.3 s 待てば遅れた応答を捨ててから送り直せる。
+#: 3 回は仮値（長く通信しなかった後の最初の 1 回だけ起きる現象で、2 回目は通る）。
+PMSL_RETRY_MAX = 3
+PMSL_RETRY_WAIT_S = 0.3
+_logger = logging.getLogger(__name__)
+
+
+def install_pmsl_retry() -> None:
+    """差し替え 13: ``ActuatorDriver.enable_modbus_control`` を包み、応答遅れの ModbusIOException をやり直す。
+
+    ModbusIOException なら ``PMSL_RETRY_WAIT_S`` 待ち → 入力バッファを捨て（``_flush_input_buffer``）→ もう一度呼ぶ。
+    追加は最大 ``PMSL_RETRY_MAX`` 回で、全部だめなら最後の例外をそのまま投げる。CancelledError（BaseException）は
+    捕まえないのでそのまま通る。走行中の timeout・retries と PMSL 以外の操作は変えない。包み済みなら二重に包まない。
+    """
+    from src.robot.core.actuator_driver import ActuatorDriver  # noqa: PLC0415
+
+    orig = ActuatorDriver.__dict__["enable_modbus_control"]
+    if getattr(orig, "_pmsl_retry", False):
+        return
+
+    @functools.wraps(orig)
+    async def with_retry(self: Any) -> None:
+        axis = getattr(self, "_axis_name", "?")
+        last: ModbusIOException | None = None
+        for n in range(PMSL_RETRY_MAX + 1):
+            if n > 0:
+                _logger.warning("Modbus 操作権: 応答が遅れたのでやり直します（軸 %s、%d 回目、前回 %s）", axis, n, last)
+                await asyncio.sleep(PMSL_RETRY_WAIT_S)
+                self._flush_input_buffer()
+            try:
+                result = await orig(self)
+            except ModbusIOException as exc:
+                last = exc
+                continue
+            if n > 0:
+                _logger.warning("Modbus 操作権: やり直し %d 回目で通りました（軸 %s）", n, axis)
+            return result
+        assert last is not None
+        raise last
+
+    with_retry._pmsl_retry = True  # type: ignore[attr-defined]  # noqa: SLF001
+    ActuatorDriver.enable_modbus_control = with_retry  # type: ignore[method-assign]
+
+
 def install_stub_button_sync() -> None:
     """差し替え 5: スタブ HW のとき、ボタンを押す直前にスタブ車両の状態へ今のペダルの値を渡す。
 
@@ -469,4 +518,5 @@ def install_all(stop: StopController) -> None:
     install_button_events()
     install_emergency_stop()
     install_cancel_guard()
+    install_pmsl_retry()
     _installed = True
