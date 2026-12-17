@@ -54,6 +54,16 @@ function PrepareConfirmPopup({ message, onYes, onNo }) {
   );
 }
 
+// 枠4 左の箱の幅を固定する: 見えない見本の文字と本当の値を同じマスに重ね、幅は見本（最長の値）で決める
+function FixedWidthText({ sample, align = 'start', children }) {
+  return (
+    <span style={{ display: 'inline-grid' }}>
+      <span aria-hidden="true" style={{ gridArea: '1 / 1', visibility: 'hidden', whiteSpace: 'nowrap' }}>{sample}</span>
+      <span style={{ gridArea: '1 / 1', justifySelf: align, whiteSpace: 'nowrap' }}>{children}</span>
+    </span>
+  );
+}
+
 function DriveMonitorScreen({
   showRefLine = true, profileMaxSpeed = null,
   // 枠3に全体進捗の図を出すか（既定は showRefLine と同じ。シーケンスは走行中の手順がモードのときだけ図を出す）
@@ -780,22 +790,31 @@ function DriveMonitorScreen({
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, whiteSpace: 'nowrap' }}>
             <span style={{ fontSize: 12, color: INK_SOFT, letterSpacing: 1 }}>実車速</span>
             <span style={{ fontSize: 'clamp(22px, 3.6vh, 36px)', fontWeight: 700, lineHeight: 1, fontFamily: 'inherit' }}>
-              {(typeof rd.actual_speed_kmh === 'number' ? rd.actual_speed_kmh : 0).toFixed(1)}
+              <FixedWidthText sample="888.8" align="end">
+                {(typeof rd.actual_speed_kmh === 'number' ? rd.actual_speed_kmh : 0).toFixed(1)}
+              </FixedWidthText>
             </span>
             <span style={{ fontSize: 12, color: INK_SOFT }}>km/h</span>
           </div>
           <div style={{ fontSize: 12, color: INK_SOFT, whiteSpace: 'nowrap', lineHeight: 1.5 }}>
             {showDevLine && (
-              isStoppingFlow
-                ? (preStopRef.current.ref != null
-                    ? `基準 ${preStopRef.current.ref.toFixed(1)} / 偏差 ${preStopRef.current.dev.toFixed(2)}`
-                    : '基準 — / 偏差 —')
-                : (rd.ref_speed_kmh ?? null) !== null
-                ? `基準 ${rd.ref_speed_kmh.toFixed(1)} / 偏差 ${(rd.actual_speed_kmh - rd.ref_speed_kmh).toFixed(2)}`
-                : '基準 — / 偏差 —'
+              <div>
+                <FixedWidthText sample="基準 888.8 / 偏差 -88.88">
+                  {isStoppingFlow
+                    ? (preStopRef.current.ref != null
+                        ? `基準 ${preStopRef.current.ref.toFixed(1)} / 偏差 ${preStopRef.current.dev.toFixed(2)}`
+                        : '基準 — / 偏差 —')
+                    : (rd.ref_speed_kmh ?? null) !== null
+                    ? `基準 ${rd.ref_speed_kmh.toFixed(1)} / 偏差 ${(rd.actual_speed_kmh - rd.ref_speed_kmh).toFixed(2)}`
+                    : '基準 — / 偏差 —'}
+                </FixedWidthText>
+              </div>
             )}
-            {showDevLine && <br />}
-            {`アクセル ${rd.accel_opening.toFixed(1)}% / ブレーキ ${rd.brake_opening.toFixed(1)}%`}
+            <div>
+              <FixedWidthText sample="アクセル 100.0% / ブレーキ 100.0%">
+                {`アクセル ${rd.accel_opening.toFixed(1)}% / ブレーキ ${rd.brake_opening.toFixed(1)}%`}
+              </FixedWidthText>
+            </div>
           </div>
         </Box>
         <Box style={{ flex: 1, minWidth: 0, minHeight: 0, padding: '2px 12px', display: 'flex', alignItems: 'center' }}>
